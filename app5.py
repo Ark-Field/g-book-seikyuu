@@ -1,0 +1,1084 @@
+import calendar
+import io
+import math
+import os
+import urllib.request
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+
+import openpyxl
+from openpyxl.cell import MergedCell
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.worksheet.page import PageMargins
+from openpyxl.worksheet.pagebreak import Break
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import cm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.pdfmetrics import registerFontFamily
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
+import requests
+import streamlit as st
+
+# ==========================================
+# 1. ページ基本設定・定数
+# ==========================================
+st.set_page_config(page_title="期間集計 請求書 発行システム", layout="wide")
+
+APP_ID = 48
+CLOSING_FIELD = "field-106"
+SUBTABLE_FIELD = "field-76"
+TARGET_KUBUN_FIELD = "field-76_8"
+TARGET_KUBUN_VALUE = "売上"
+TAX_RATE = Decimal("0.10")
+ITEMS_PER_PAGE = 18
+
+CLOSING_OPTIONS = [
+    ("すべて", None),
+    ("10日締め (10)", 10),
+    ("15日締め (15)", 15),
+    ("20日締め (20)", 20),
+    ("月末締め (99)", 99),
+]
+
+COMPANY_INFO = {
+    "name": "株式会社 ジーブック",
+    "zip": "〒000-0000",
+    "address": "埼玉県入間郡三芳町北永井144-1",
+    "tel": "TEL 049-259-9701",
+}
+
+BANK_INFO_PROVISIONAL = (
+    "【振込先（暫定）】〇〇銀行 △△支店（普通）1234567 口座名義：カ）ジーブック"
+)
+
+if "pocket" in st.secrets:
+    POCKET_API_KEY = st.secrets["pocket"].get("api_key", "")
+    POCKET_BASE_URL = st.secrets["pocket"].get(
+        "base_url", "https://app070.at-pocket.com/arkf05_bb"
+    )
+else:
+    POCKET_API_KEY = st.secrets.get("ATPOCKET_API_TOKEN", "")
+    POCKET_BASE_URL = "https://app070.at-pocket.com/arkf05_bb"
+
+
+# ==========================================
+# 2. 日本語フォント登録（同梱フォント優先＋自動取得フォールバック）
+# ==========================================
+def setup_japanese_font():
+    reg_path = "NotoSansJP-Regular.ttf"
+    bold_path = "NotoSansJP-Bold.ttf"
+
+    if not os.path.exists(reg_path):
+        try:
+            urllib.request.urlretrieve(
+                "https://github.com/google/fonts/raw/main/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf",
+                reg_path,
+            )
+        except Exception:
+            pass
+
+    if os.path.exists(reg_path):
+        try:
+            pdfmetrics.registerFont(TTFont("JPFont", reg_path))
+            b_target = bold_path if os.path.exists(bold_path) else reg_path
+            pdfmetrics.registerFont(TTFont("JPFont-Bold", b_target))
+            registerFontFamily("JPFont", normal="JPFont", bold="JPFont-Bold")
+            return "JPFont", "JPFont-Bold"
+        except Exception:
+            pass
+
+    win_font = os.path.join(
+        os.environ.get("SystemRoot", "C:\\Windows"), "Fonts", "msgothic.ttc"
+    )
+    if os.path.exists(win_font):
+        try:
+            pdfmetrics.registerFont(TTFont("JPFont", win_font, subfontIndex=0))
+            pdfmetrics.registerFont(TTFont("JPFont-Bold", win_font, subfontIndex=0))
+            registerFontFamily("JPFont", normal="JPFont", bold="JPFont-Bold")
+            return "JPFont", "JPFont-Bold"
+        except Exception:
+            pass
+
+    return "Helvetica", "Helvetica-Bold"
+
+
+FONT_NAME, BOLD_FONT_NAME = setup_japanese_font()
+
+
+# ==========================================
+# 3. パスワード認証（PW: gbook）
+# ==========================================
+def check_password():
+    if st.session_state.get("authenticated", False):
+        return True
+
+    st.title("🔒 期間集計 請求書 発行システム")
+    pw = st.text_input("パスワードを入力してください", type="password")
+    if st.button("ログイン"):
+        correct_pw = st.secrets.get("APP_PASSWORD", "gbook")
+        if pw == correct_pw:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("パスワードが正しくありません。")
+    return False
+
+
+# ==========================================
+# 4. ＠ポケット API 連携・日付＆数値・集計ユーティリティ
+# ==========================================
+def clean_val(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, dict):
+        for key in ("value", "name", "label", "text", "title", "code"):
+            if key in val and val.get(key) is not None:
+                res = clean_val(val.get(key))
+                if res:
+                    return res
+        return ""
+    if isinstance(val, list):
+        return ", ".join(clean_val(v) for v in val if clean_val(v))
+    s = str(val).strip().strip("\u3000")
+    if s.lower() in ["none", "nan", "nat", "null"]:
+        return ""
+    return s
+
+
+def parse_number(val_str):
+    s = (
+        clean_val(val_str)
+        .replace(",", "")
+        .replace("¥", "")
+        .replace("￥", "")
+        .replace("円", "")
+        .strip()
+    )
+    if not s:
+        return None
+    try:
+        f = float(s)
+        return int(f) if f.is_integer() else f
+    except ValueError:
+        return None
+
+
+def parse_closing_code(val) -> int | None:
+    s = clean_val(val)
+    if not s:
+        return None
+    if "末" in s or "99" in s:
+        return 99
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if not digits:
+        return None
+    n = int(digits)
+    return n if n in (10, 15, 20, 99) else n
+
+
+def parse_item_date(val_str: str) -> date | None:
+    s = clean_val(val_str)
+    if not s:
+        return None
+    s_norm = s[:10].replace("/", "-").replace(".", "-")
+    parts = s_norm.split("-")
+    if len(parts) == 3:
+        try:
+            y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+            return date(y, m, d)
+        except ValueError:
+            pass
+    if len(s_norm) == 8 and s_norm.isdigit():
+        try:
+            return date(int(s_norm[:4]), int(s_norm[4:6]), int(s_norm[6:8]))
+        except ValueError:
+            pass
+    return None
+
+
+def compute_closing_period(ref_year: int, ref_month: int, closing_code: int | None) -> tuple[date, date]:
+    """
+    指定年・月と締日コード（10/15/20/99）から対象期間（開始日, 終了日）を計算する。
+    例:
+      - 99（月末）: ref_year/ref_month の 1日 〜 末日
+      - 20（20日）: 前月21日 〜 当月20日
+      - 15（15日）: 前月16日 〜 当月15日
+      - 10（10日）: 前月11日 〜 当月10日
+    """
+    if closing_code is None or closing_code == 99:
+        last_day = calendar.monthrange(ref_year, ref_month)[1]
+        return date(ref_year, ref_month, 1), date(ref_year, ref_month, last_day)
+
+    day_clamped = min(closing_code, calendar.monthrange(ref_year, ref_month)[1])
+    end_d = date(ref_year, ref_month, day_clamped)
+
+    if ref_month == 1:
+        prev_y, prev_m = ref_year - 1, 12
+    else:
+        prev_y, prev_m = ref_year, ref_month - 1
+
+    prev_last = calendar.monthrange(prev_y, prev_m)[1]
+    start_day = min(closing_code + 1, prev_last)
+    start_d = date(prev_y, prev_m, start_day)
+    return start_d, end_d
+
+
+def calc_tax_and_total(subtotal_int: int) -> tuple[int, int]:
+    """
+    税抜合計から消費税（10%・四捨五入）と税込合計を算出する。
+    """
+    sub_dec = Decimal(subtotal_int)
+    tax_dec = (sub_dec * TAX_RATE).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    tax_int = int(tax_dec)
+    return tax_int, subtotal_int + tax_int
+
+
+def extract_record_id(item: dict, rec_body: dict) -> str:
+    for src in (rec_body, item):
+        if not isinstance(src, dict):
+            continue
+        for key in ("Id", "id", "recordId", "record_id", "$id"):
+            val = clean_val(src.get(key))
+            if val:
+                return val
+    return ""
+
+
+def _parse_response_records(data: dict) -> list[dict]:
+    raw_items = data.get("records", data.get("Data", data.get("Records", [])))
+    if not isinstance(raw_items, list):
+        return []
+
+    parsed = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        rec_body = item.get("record", {})
+        if not isinstance(rec_body, dict):
+            rec_body = {}
+        rec_id = extract_record_id(item, rec_body)
+        merged = {**item, **rec_body}
+        merged["_recordId"] = rec_id
+        parsed.append(merged)
+    return parsed
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_all_order_records(max_records: int = 1000) -> list[dict]:
+    """
+    ＠ポケット（APP_ID=48）から全レコードを取得する。
+    """
+    if not POCKET_API_KEY:
+        raise RuntimeError("Secrets に [pocket] api_key が設定されていません。")
+
+    url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
+    headers = {
+        "X-At-Pocket-API-Key": POCKET_API_KEY,
+        "Accept": "application/json",
+    }
+
+    all_recs = []
+    limit = 100
+    offset = 0
+
+    while len(all_recs) < max_records:
+        query_str = f"order by Id desc limit {limit} offset {offset}"
+        resp = requests.get(url, headers=headers, params={"query": query_str}, timeout=25)
+        if resp.status_code != 200:
+            if offset == 0:
+                resp2 = requests.get(
+                    url, headers=headers, params={"query": f"limit {limit} offset {offset}"}, timeout=25
+                )
+                if resp2.status_code != 200:
+                    raise RuntimeError(f"API取得エラー（HTTP {resp.status_code}）: {resp.text[:300]}")
+                batch = _parse_response_records(resp2.json())
+            else:
+                break
+        else:
+            batch = _parse_response_records(resp.json())
+
+        if not batch:
+            break
+
+        all_recs.extend(batch)
+        if len(batch) < limit:
+            break
+        offset += limit
+
+    return all_recs[:max_records]
+
+
+def combine_item_name(book_title: str, sub_item_name: str) -> str:
+    b = clean_val(book_title)
+    s = clean_val(sub_item_name)
+    if b and s:
+        if b == s:
+            return b
+        return f"{b} / {s}"
+    return b or s
+
+
+def build_customer_invoices(
+    records: list[dict],
+    start_date: date,
+    end_date: date,
+    selected_closing: int | None,
+) -> dict[str, dict]:
+    """
+    期間（start_date〜end_date）と締日グループ（field-106）に基づいて、
+    区分（field-76_8）に「売上」を含む明細を顧客（field-11）単位で集計する。
+    """
+    invoices: dict[str, dict] = {}
+
+    for rec in records:
+        customer = clean_val(rec.get("field-11", ""))
+        if not customer:
+            continue
+
+        closing_code = parse_closing_code(rec.get(CLOSING_FIELD, ""))
+        if selected_closing is not None and closing_code != selected_closing:
+            continue
+
+        book1 = clean_val(rec.get("field-16", ""))
+        order_no = clean_val(rec.get("field-2", ""))
+
+        raw_sub = rec.get(SUBTABLE_FIELD, [])
+        if isinstance(raw_sub, dict):
+            raw_sub = raw_sub.get("value", raw_sub.get("records", []))
+        if not isinstance(raw_sub, list):
+            continue
+
+        for row_item in raw_sub:
+            if not isinstance(row_item, dict):
+                continue
+            r_body = row_item.get("record", row_item)
+            if not isinstance(r_body, dict):
+                continue
+
+            kubun = clean_val(r_body.get(TARGET_KUBUN_FIELD, "")).strip().strip("\u3000")
+            if TARGET_KUBUN_VALUE not in kubun:
+                continue
+
+            d_raw = clean_val(r_body.get("field-76_1", ""))
+            d_obj = parse_item_date(d_raw)
+            if d_obj is None:
+                continue
+            if not (start_date <= d_obj <= end_date):
+                continue
+
+            amt_raw = clean_val(r_body.get("field-76_6", ""))
+            amt_num = parse_number(amt_raw)
+            if amt_num is None:
+                unit_n = parse_number(r_body.get("field-76_5", ""))
+                copies_n = parse_number(r_body.get("field-76_4", ""))
+                if unit_n is not None and copies_n is not None:
+                    amt_num = int(round(unit_n * copies_n))
+                else:
+                    amt_num = 0
+
+            note_val = clean_val(r_body.get("field-76_3", ""))
+            if not note_val and order_no:
+                note_val = f"受注:{order_no}"
+
+            if customer not in invoices:
+                invoices[customer] = {
+                    "customer": customer,
+                    "closing_code": closing_code,
+                    "items": [],
+                    "subtotal": 0,
+                    "tax": 0,
+                    "total": 0,
+                }
+
+            invoices[customer]["items"].append(
+                {
+                    "date_obj": d_obj,
+                    "date": d_obj.strftime("%Y/%m/%d"),
+                    "item_name": combine_item_name(book1, r_body.get("field-76_2", "")),
+                    "copies": clean_val(r_body.get("field-76_4", "")),
+                    "unit_price": clean_val(r_body.get("field-76_5", "")),
+                    "amount_num": int(round(amt_num)),
+                    "note": note_val,
+                }
+            )
+            invoices[customer]["subtotal"] += int(round(amt_num))
+
+    for cust_name, inv in invoices.items():
+        inv["items"].sort(key=lambda x: (x["date_obj"], x["item_name"]))
+        tax_val, total_val = calc_tax_and_total(inv["subtotal"])
+        inv["tax"] = tax_val
+        inv["total"] = total_val
+
+    return dict(sorted(invoices.items(), key=lambda kv: kv[0]))
+
+
+# ==========================================
+# 5. PDF 生成（ReportLab：A4縦 1面 請求書・1得意先＝1請求書）
+# ==========================================
+def fmt_num_display(val_str):
+    num = parse_number(val_str)
+    if num is None:
+        return clean_val(val_str)
+    if isinstance(num, int):
+        return f"{num:,}"
+    return f"{num:,.2f}".rstrip("0").rstrip(".")
+
+
+def draw_single_invoice_page(
+    c,
+    inv_data: dict,
+    billing_date_str: str,
+    period_str: str,
+    bank_info: str,
+    remarks: str,
+    page_idx: int,
+    total_pages: int,
+    page_items: list[dict],
+    show_subtotal_on_page: bool,
+):
+    page_w, page_h = A4
+    margin_x = 28
+    top_y = page_h - 32
+    bot_y = 32
+    usable_w = page_w - margin_x * 2
+
+    navy = colors.HexColor("#1E3A8A")
+    royal_blue = colors.HexColor("#1D4ED8")
+    soft_blue_bg = colors.HexColor("#DBEAFE")
+    zebra_bg = colors.HexColor("#F8FAFC")
+    ink_dark = colors.HexColor("#0F172A")
+
+    # タイトル
+    c.setFillColor(navy)
+    c.setFont(BOLD_FONT_NAME, 18)
+    c.drawCentredString(page_w / 2, top_y - 16, "請 求 書")
+    c.setStrokeColor(royal_blue)
+    c.setLineWidth(1.5)
+    c.line(page_w / 2 - 75, top_y - 21, page_w / 2 + 75, top_y - 21)
+
+    # 請求日・ページ番号（右上）
+    c.setFillColor(ink_dark)
+    c.setFont(BOLD_FONT_NAME, 8.5)
+    c.drawRightString(page_w - margin_x, top_y - 10, f"請求日：{billing_date_str}")
+    c.setFont(BOLD_FONT_NAME, 7.5)
+    c.drawRightString(page_w - margin_x, top_y - 21, f"Page {page_idx} / {total_pages}")
+
+    # 宛名（左上）
+    c.setFillColor(ink_dark)
+    c.setFont(BOLD_FONT_NAME, 13)
+    c.drawString(margin_x, top_y - 44, f"{inv_data['customer']} 御中")
+    c.setStrokeColor(navy)
+    c.setLineWidth(1.1)
+    c.line(margin_x, top_y - 48, margin_x + 290, top_y - 48)
+
+    # 挨拶文・対象期間
+    c.setFont(BOLD_FONT_NAME, 8.5)
+    c.drawString(margin_x, top_y - 62, "下記の通りご請求いたします。")
+    c.setFillColor(navy)
+    c.drawString(margin_x, top_y - 75, f"対象期間：{period_str}")
+
+    # 請求金額ボックス（左上中段）
+    box_w, box_h = 260, 32
+    box_x = margin_x
+    box_y = top_y - 114
+    c.setFillColor(soft_blue_bg)
+    c.rect(box_x, box_y, box_w, box_h, fill=1, stroke=0)
+    c.setStrokeColor(navy)
+    c.setLineWidth(1.0)
+    c.rect(box_x, box_y, box_w, box_h)
+
+    c.setFillColor(navy)
+    c.setFont(BOLD_FONT_NAME, 9.0)
+    c.drawString(box_x + 10, box_y + 11, "ご請求金額（税込）")
+    c.setFont(BOLD_FONT_NAME, 13.5)
+    c.drawRightString(box_x + box_w - 10, box_y + 9, f"¥ {inv_data['total']:,}")
+
+    # 発行元（右上）
+    comp_x = page_w - margin_x - 215
+    c.setFillColor(navy)
+    c.setFont(BOLD_FONT_NAME, 10.5)
+    c.drawString(comp_x, top_y - 44, COMPANY_INFO["name"])
+    c.setFillColor(ink_dark)
+    c.setFont(BOLD_FONT_NAME, 8.0)
+    c.drawString(comp_x, top_y - 57, f"{COMPANY_INFO['zip']} {COMPANY_INFO['address']}")
+    c.drawString(comp_x, top_y - 69, COMPANY_INFO["tel"])
+
+    # 明細テーブル（日付｜品名｜部数｜単価｜金額｜備考）
+    table_top = box_y - 14
+    hdr_h = 18
+    row_h = 21
+
+    col_w = [62, 205, 52, 62, 72, usable_w - (62 + 205 + 52 + 62 + 72)]
+    col_x = [margin_x]
+    for w in col_w:
+        col_x.append(col_x[-1] + w)
+
+    headers = ["日付", "品名", "部数", "単価", "金額", "備考"]
+    c.setFillColor(navy)
+    c.rect(margin_x, table_top - hdr_h, usable_w, hdr_h, fill=1, stroke=0)
+    c.setStrokeColor(navy)
+    c.setLineWidth(0.9)
+    c.rect(margin_x, table_top - hdr_h, usable_w, hdr_h)
+
+    c.setFillColor(colors.white)
+    c.setFont(BOLD_FONT_NAME, 8.0)
+    for i, h_txt in enumerate(headers):
+        if i > 0:
+            c.setStrokeColor(colors.HexColor("#60A5FA"))
+            c.line(col_x[i], table_top, col_x[i], table_top - hdr_h)
+        c.drawCentredString(col_x[i] + col_w[i] / 2, table_top - hdr_h + 5.5, h_txt)
+
+    curr_y = table_top - hdr_h
+    for r_idx in range(ITEMS_PER_PAGE):
+        y_bot = curr_y - row_h
+        if r_idx % 2 == 1:
+            c.setFillColor(zebra_bg)
+            c.rect(margin_x, y_bot, usable_w, row_h, fill=1, stroke=0)
+
+        c.setStrokeColor(navy)
+        c.setLineWidth(0.6)
+        c.rect(margin_x, y_bot, usable_w, row_h)
+
+        c.setStrokeColor(colors.HexColor("#93C5FD"))
+        c.setLineWidth(0.4)
+        for i in range(1, len(col_w)):
+            c.line(col_x[i], curr_y, col_x[i], y_bot)
+
+        if r_idx < len(page_items):
+            it = page_items[r_idx]
+            c.setFillColor(ink_dark)
+            c.setFont(BOLD_FONT_NAME, 7.8)
+            c.drawCentredString(col_x[0] + col_w[0] / 2, y_bot + 6.5, it["date"])
+            c.drawString(col_x[1] + 4, y_bot + 6.5, it["item_name"][:34])
+            c.drawRightString(col_x[2] + col_w[2] - 4, y_bot + 6.5, fmt_num_display(it["copies"]))
+            c.drawRightString(col_x[3] + col_w[3] - 4, y_bot + 6.5, fmt_num_display(it["unit_price"]))
+            c.setFillColor(navy)
+            c.drawRightString(col_x[4] + col_w[4] - 4, y_bot + 6.5, f"{it['amount_num']:,}")
+            c.setFillColor(ink_dark)
+            c.setFont(BOLD_FONT_NAME, 7.3)
+            c.drawString(col_x[5] + 4, y_bot + 6.5, it["note"][:22])
+
+        curr_y = y_bot
+
+    # 集計サマリー（税抜合計・消費税・税込合計）
+    sum_top = curr_y - 8
+    sum_row_h = 18
+    sum_box_w = 240
+    sum_box_x = margin_x + usable_w - sum_box_w
+
+    sum_rows = [
+        ("税抜き合計", f"¥ {inv_data['subtotal']:,}" if show_subtotal_on_page else "（次頁へ続く）"),
+        ("消費税（10%・四捨五入）", f"¥ {inv_data['tax']:,}" if show_subtotal_on_page else "—"),
+        ("請求金額（税込）", f"¥ {inv_data['total']:,}" if show_subtotal_on_page else "—"),
+    ]
+
+    for idx_s, (label_s, val_s) in enumerate(sum_rows):
+        sy_bot = sum_top - (idx_s + 1) * sum_row_h
+        is_grand = idx_s == 2
+        if is_grand:
+            c.setFillColor(soft_blue_bg)
+            c.rect(sum_box_x, sy_bot, sum_box_w, sum_row_h, fill=1, stroke=0)
+
+        c.setStrokeColor(navy)
+        c.setLineWidth(0.9 if is_grand else 0.6)
+        c.rect(sum_box_x, sy_bot, sum_box_w, sum_row_h)
+        c.line(sum_box_x + 125, sy_bot + sum_row_h, sum_box_x + 125, sy_bot)
+
+        c.setFillColor(navy if is_grand else ink_dark)
+        c.setFont(BOLD_FONT_NAME, 8.2 if is_grand else 7.8)
+        c.drawString(sum_box_x + 6, sy_bot + 5.5, label_s)
+        c.setFont(BOLD_FONT_NAME, 9.5 if is_grand else 8.2)
+        c.drawRightString(sum_box_x + sum_box_w - 6, sy_bot + 5.5, val_s)
+
+    # 左下：振込先＆フリー入力備考
+    left_sec_w = usable_w - sum_box_w - 10
+    left_top = sum_top
+    left_h = sum_row_h * 3
+    left_bot = left_top - left_h
+
+    c.setStrokeColor(navy)
+    c.setLineWidth(0.7)
+    c.rect(margin_x, left_bot, left_sec_w, left_h)
+
+    c.setFillColor(navy)
+    c.setFont(BOLD_FONT_NAME, 7.5)
+    c.drawString(margin_x + 6, left_top - 11, "【振込先】")
+    c.setFillColor(ink_dark)
+    c.setFont(BOLD_FONT_NAME, 7.2)
+    c.drawString(margin_x + 8, left_top - 22, bank_info[:62])
+
+    c.setFillColor(navy)
+    c.setFont(BOLD_FONT_NAME, 7.5)
+    c.drawString(margin_x + 6, left_top - 34, "【備考】")
+    c.setFillColor(ink_dark)
+    c.setFont(BOLD_FONT_NAME, 7.2)
+    rem_lines = remarks.splitlines() or [""]
+    for idx_r, r_line in enumerate(rem_lines[:2]):
+        c.drawString(margin_x + 8, left_top - 44 - idx_r * 8.5, r_line[:62])
+
+    _ = bot_y
+
+
+def generate_invoices_pdf_bytes(
+    invoices_list: list[dict],
+    billing_date_str: str,
+    period_str: str,
+    bank_info: str,
+    remarks: str,
+) -> bytes:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+
+    for inv in invoices_list:
+        items = inv["items"]
+        chunks = [items[i : i + ITEMS_PER_PAGE] for i in range(0, len(items), ITEMS_PER_PAGE)] or [[]]
+        total_pages = len(chunks)
+        for p_idx, chunk in enumerate(chunks, start=1):
+            draw_single_invoice_page(
+                c=c,
+                inv_data=inv,
+                billing_date_str=billing_date_str,
+                period_str=period_str,
+                bank_info=bank_info,
+                remarks=remarks,
+                page_idx=p_idx,
+                total_pages=total_pages,
+                page_items=chunk,
+                show_subtotal_on_page=(p_idx == total_pages),
+            )
+            c.showPage()
+
+    c.save()
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# ==========================================
+# 6. Excel 生成（OpenPyXL：A4縦 1面 請求書・1得意先＝1請求書）
+# ==========================================
+def build_excel_invoice_block(
+    ws,
+    start_row: int,
+    inv_data: dict,
+    billing_date_str: str,
+    period_str: str,
+    bank_info: str,
+    remarks: str,
+    page_idx: int,
+    total_pages: int,
+    page_items: list[dict],
+    show_subtotal_on_page: bool,
+) -> int:
+    font_title = Font(name="Meiryo UI", size=16, bold=True, color="1E3A8A")
+    font_bold = Font(name="Meiryo UI", size=9, bold=True, color="1E3A8A")
+    font_reg = Font(name="Meiryo UI", size=8.5, bold=True, color="0F172A")
+    font_small = Font(name="Meiryo UI", size=7.8, bold=True, color="0F172A")
+    font_total = Font(name="Meiryo UI", size=10.5, bold=True, color="1E3A8A")
+    font_hdr_w = Font(name="Meiryo UI", size=8, bold=True, color="FFFFFF")
+
+    fill_hdr = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    fill_soft = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+    fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+    thin = Side(border_style="thin", color="60A5FA")
+    med = Side(border_style="medium", color="1E3A8A")
+
+    def set_cell_safe(r_i, c_i, val=None, font=None, fill=None, border=None, alignment=None, num_format=None):
+        cell = ws.cell(row=r_i, column=c_i)
+        if val is not None and not isinstance(cell, MergedCell):
+            cell.value = val
+        if font is not None:
+            cell.font = font
+        if fill is not None:
+            cell.fill = fill
+        if border is not None:
+            cell.border = border
+        if alignment is not None:
+            cell.alignment = alignment
+        if num_format is not None and not isinstance(cell, MergedCell):
+            cell.number_format = num_format
+        return cell
+
+    r = start_row
+    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=5)
+    set_cell_safe(r, 1, val="請 求 書", font=font_title, alignment=Alignment(horizontal="center", vertical="center"))
+    set_cell_safe(r, 6, val=f"請求日：{billing_date_str}", font=font_reg, alignment=Alignment(horizontal="right", vertical="center"))
+    ws.row_dimensions[r].height = 24
+
+    r += 1
+    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
+    set_cell_safe(r, 1, val=f"{inv_data['customer']} 御中", font=Font(name="Meiryo UI", size=11.5, bold=True, color="0F172A"))
+    for c_i in range(1, 4):
+        set_cell_safe(r, c_i, border=Border(bottom=med))
+
+    ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
+    set_cell_safe(r, 5, val=COMPANY_INFO["name"], font=font_bold, alignment=Alignment(horizontal="left", vertical="center"))
+    ws.row_dimensions[r].height = 20
+
+    r += 1
+    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
+    set_cell_safe(r, 1, val="下記の通りご請求いたします。", font=font_reg)
+    ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
+    set_cell_safe(r, 5, val=f"{COMPANY_INFO['zip']} {COMPANY_INFO['address']}", font=font_small)
+    ws.row_dimensions[r].height = 16
+
+    r += 1
+    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
+    set_cell_safe(r, 1, val=f"対象期間：{period_str}", font=font_bold)
+    ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
+    set_cell_safe(r, 5, val=f"{COMPANY_INFO['tel']} (Page {page_idx}/{total_pages})", font=font_small)
+    ws.row_dimensions[r].height = 16
+
+    r += 1
+    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=2)
+    ws.merge_cells(start_row=r, start_column=3, end_row=r, end_column=4)
+    set_cell_safe(r, 1, val="ご請求金額（税込）", font=font_bold, fill=fill_soft, alignment=Alignment(horizontal="center", vertical="center"))
+    set_cell_safe(
+        r, 3,
+        val=inv_data["total"] if show_subtotal_on_page else None,
+        font=font_total,
+        fill=fill_soft,
+        num_format="¥#,##0",
+        alignment=Alignment(horizontal="right", vertical="center"),
+    )
+    for c_i in range(1, 5):
+        set_cell_safe(r, c_i, border=Border(top=med, bottom=med, left=med if c_i == 1 else thin, right=med if c_i == 4 else thin))
+    ws.row_dimensions[r].height = 22
+
+    r += 1
+    ws.row_dimensions[r].height = 8
+
+    # 明細ヘッダー（日付｜品名｜部数｜単価｜金額｜備考）
+    r += 1
+    hdr_titles = ["日付", "品名", "部数", "単価", "金額", "備考"]
+    for c_i, h_t in enumerate(hdr_titles, start=1):
+        set_cell_safe(
+            r, c_i,
+            val=h_t,
+            font=font_hdr_w,
+            fill=fill_hdr,
+            alignment=Alignment(horizontal="center", vertical="center"),
+            border=Border(top=med, bottom=med, left=med if c_i == 1 else thin, right=med if c_i == 6 else thin),
+        )
+    ws.row_dimensions[r].height = 18
+
+    for idx_row in range(ITEMS_PER_PAGE):
+        r += 1
+        ws.row_dimensions[r].height = 18
+        row_fill = fill_zebra if idx_row % 2 == 1 else None
+
+        for c_i in range(1, 7):
+            set_cell_safe(
+                r, c_i,
+                font=font_reg,
+                fill=row_fill,
+                border=Border(top=thin, bottom=thin, left=med if c_i == 1 else thin, right=med if c_i == 6 else thin),
+            )
+
+        if idx_row < len(page_items):
+            it = page_items[idx_row]
+            set_cell_safe(r, 1, val=it["date"], alignment=Alignment(horizontal="center", vertical="center"))
+            set_cell_safe(r, 2, val=it["item_name"], alignment=Alignment(horizontal="left", vertical="center"))
+
+            for col_idx, key_name in [(3, "copies"), (4, "unit_price")]:
+                num_v = parse_number(it[key_name])
+                set_cell_safe(
+                    r, col_idx,
+                    val=num_v if num_v is not None else it[key_name],
+                    num_format="#,##0" if isinstance(num_v, (int, float)) else None,
+                    alignment=Alignment(horizontal="right", vertical="center"),
+                )
+
+            set_cell_safe(r, 5, val=it["amount_num"], num_format="#,##0", alignment=Alignment(horizontal="right", vertical="center"))
+            set_cell_safe(r, 6, val=it["note"], font=font_small, alignment=Alignment(horizontal="left", vertical="center"))
+
+    r += 1
+    ws.row_dimensions[r].height = 8
+
+    # 下部：振込先・備考（左1〜3列）＋ 税抜き合計・消費税・請求金額（右4〜6列）
+    s1 = r + 1
+    s2 = s1 + 1
+    s3 = s1 + 2
+    ws.row_dimensions[s1].height = 18
+    ws.row_dimensions[s2].height = 18
+    ws.row_dimensions[s3].height = 20
+
+    ws.merge_cells(start_row=s1, start_column=1, end_row=s1, end_column=3)
+    ws.merge_cells(start_row=s2, start_column=1, end_row=s3, end_column=3)
+    ws.merge_cells(start_row=s1, start_column=4, end_row=s1, end_column=5)
+    ws.merge_cells(start_row=s2, start_column=4, end_row=s2, end_column=5)
+    ws.merge_cells(start_row=s3, start_column=4, end_row=s3, end_column=5)
+
+    set_cell_safe(s1, 1, val=f"振込先：{bank_info}", font=font_small, alignment=Alignment(horizontal="left", vertical="center", wrap_text=True))
+    set_cell_safe(s2, 1, val=f"【備考】{remarks}", font=font_small, alignment=Alignment(horizontal="left", vertical="top", wrap_text=True))
+
+    set_cell_safe(s1, 4, val="税抜き合計", font=font_bold, alignment=Alignment(horizontal="center", vertical="center"))
+    set_cell_safe(
+        s1, 6,
+        val=inv_data["subtotal"] if show_subtotal_on_page else None,
+        font=font_reg,
+        num_format="¥#,##0",
+        alignment=Alignment(horizontal="right", vertical="center"),
+    )
+
+    set_cell_safe(s2, 4, val="消費税（10%・四捨五入）", font=font_bold, alignment=Alignment(horizontal="center", vertical="center"))
+    set_cell_safe(
+        s2, 6,
+        val=inv_data["tax"] if show_subtotal_on_page else None,
+        font=font_reg,
+        num_format="¥#,##0",
+        alignment=Alignment(horizontal="right", vertical="center"),
+    )
+
+    set_cell_safe(s3, 4, val="請求金額（税込）", font=font_bold, fill=fill_soft, alignment=Alignment(horizontal="center", vertical="center"))
+    set_cell_safe(
+        s3, 6,
+        val=inv_data["total"] if show_subtotal_on_page else None,
+        font=font_total,
+        fill=fill_soft,
+        num_format="¥#,##0",
+        alignment=Alignment(horizontal="right", vertical="center"),
+    )
+
+    for rr in (s1, s2, s3):
+        for cc in range(1, 7):
+            set_cell_safe(
+                rr, cc,
+                border=Border(
+                    top=med if rr == s1 else thin,
+                    bottom=med if rr == s3 else thin,
+                    left=med if cc in (1, 4) else thin,
+                    right=med if cc in (3, 6) else thin,
+                ),
+            )
+
+    return s3
+
+
+def generate_invoices_excel_bytes(
+    invoices_list: list[dict],
+    billing_date_str: str,
+    period_str: str,
+    bank_info: str,
+    remarks: str,
+) -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "請求書"
+    ws.views.sheetView[0].showGridLines = True
+
+    col_widths = {
+        "A": 13,
+        "B": 34,
+        "C": 10,
+        "D": 12,
+        "E": 14,
+        "F": 24,
+    }
+    for col_letter, w in col_widths.items():
+        ws.column_dimensions[col_letter].width = w
+
+    page_blocks = []
+    for inv in invoices_list:
+        items = inv["items"]
+        chunks = [items[i : i + ITEMS_PER_PAGE] for i in range(0, len(items), ITEMS_PER_PAGE)] or [[]]
+        total_pages = len(chunks)
+        for p_idx, chunk in enumerate(chunks, start=1):
+            page_blocks.append((inv, chunk, p_idx, total_pages, p_idx == total_pages))
+
+    curr_row = 1
+    total_sheets = max(1, len(page_blocks))
+
+    for idx_b, (inv, chunk, p_idx, total_pages, is_last_p) in enumerate(page_blocks):
+        end_r = build_excel_invoice_block(
+            ws=ws,
+            start_row=curr_row,
+            inv_data=inv,
+            billing_date_str=billing_date_str,
+            period_str=period_str,
+            bank_info=bank_info,
+            remarks=remarks,
+            page_idx=p_idx,
+            total_pages=total_pages,
+            page_items=chunk,
+            show_subtotal_on_page=is_last_p,
+        )
+        if idx_b < len(page_blocks) - 1:
+            ws.row_breaks.append(Break(id=end_r))
+            curr_row = end_r + 1
+        else:
+            curr_row = end_r
+
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.orientation = ws.ORIENTATION_PORTRAIT
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = total_sheets
+    ws.print_area = f"A1:F{curr_row}"
+    ws.page_margins = PageMargins(left=0.35, right=0.35, top=0.4, bottom=0.4, header=0.1, footer=0.1)
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return out.getvalue()
+
+
+# ==========================================
+# 7. メイン UI
+# ==========================================
+def main():
+    if not check_password():
+        return
+
+    st.title("🧾 期間集計 請求書 発行システム（APPID: 48）")
+
+    today_d = date.today()
+    default_start, default_end = compute_closing_period(today_d.year, today_d.month, 99)
+
+    if "inv_start_date" not in st.session_state:
+        st.session_state["inv_start_date"] = default_start
+    if "inv_end_date" not in st.session_state:
+        st.session_state["inv_end_date"] = default_end
+
+    with st.sidebar:
+        st.header("🗓️ 締日グループ・期間指定")
+        closing_labels = [lbl for lbl, _ in CLOSING_OPTIONS]
+        closing_map = {lbl: code for lbl, code in CLOSING_OPTIONS}
+        selected_closing_label = st.selectbox("締日グループ（field-106）", closing_labels, index=0)
+        selected_closing_code = closing_map[selected_closing_label]
+
+        col_ym1, col_ym2 = st.columns(2)
+        with col_ym1:
+            ref_year = st.number_input("対象年", min_value=2020, max_value=2035, value=today_d.year, step=1)
+        with col_ym2:
+            ref_month = st.number_input("対象月", min_value=1, max_value=12, value=today_d.month, step=1)
+
+        if st.button("📅 締日・対象月から期間を自動セット", use_container_width=True):
+            auto_s, auto_e = compute_closing_period(int(ref_year), int(ref_month), selected_closing_code)
+            st.session_state["inv_start_date"] = auto_s
+            st.session_state["inv_end_date"] = auto_e
+            st.rerun()
+
+        start_date_val = st.date_input("集計開始日（field-76_1）", key="inv_start_date")
+        end_date_val = st.date_input("集計終了日（field-76_1）", key="inv_end_date")
+
+        if st.button("🔄 データ再取得（キャッシュ更新）", type="primary", use_container_width=True):
+            st.cache_data.clear()
+
+        st.divider()
+        st.header("📝 請求書設定")
+        billing_date_val = st.date_input("請求日", value=today_d)
+        billing_date_str = billing_date_val.strftime("%Y年%m月%d日")
+        bank_info_input = st.text_input("振込先（暫定）", value=BANK_INFO_PROVISIONAL)
+        remarks_input = st.text_area("備考（フリー入力）", height=80, placeholder="自由入力")
+
+    if start_date_val > end_date_val:
+        st.error("集計開始日が集計終了日より後になっています。期間を確認してください。")
+        return
+
+    try:
+        with st.spinner("＠ポケットから受注・明細データを取得中..."):
+            all_records = fetch_all_order_records()
+    except Exception as e:
+        st.error(f"データ取得に失敗しました：{e}")
+        return
+
+    invoices_dict = build_customer_invoices(
+        records=all_records,
+        start_date=start_date_val,
+        end_date=end_date_val,
+        selected_closing=selected_closing_code,
+    )
+
+    period_str = f"{start_date_val.strftime('%Y/%m/%d')} 〜 {end_date_val.strftime('%Y/%m/%d')}"
+
+    if not invoices_dict:
+        st.warning(
+            f"指定条件（締日: {selected_closing_label} / 期間: {period_str} / 区分: {TARGET_KUBUN_VALUE}）に該当する請求対象データがありません。"
+        )
+        return
+
+    customer_names = list(invoices_dict.keys())
+    output_mode = st.radio(
+        "出力対象",
+        ["選択した1得意先のみ", f"この締日グループの全得意先一括（{len(customer_names)} 社）"],
+        horizontal=True,
+    )
+
+    selected_customer = st.selectbox("得意先を選択", customer_names)
+
+    if output_mode.startswith("選択した1得意先のみ"):
+        target_invoices = [invoices_dict[selected_customer]]
+        file_suffix = selected_customer
+    else:
+        target_invoices = list(invoices_dict.values())
+        file_suffix = f"一括_{selected_closing_label}_{start_date_val.strftime('%Y%m%d')}_{end_date_val.strftime('%Y%m%d')}"
+
+    cur_inv = invoices_dict[selected_customer]
+    st.subheader(f"📋 請求プレビュー：{selected_customer} 御中")
+    st.caption(f"対象期間：{period_str} ／ 下記の通りご請求いたします。")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("売上明細件数", f"{len(cur_inv['items'])} 件")
+    m2.metric("税抜き合計", f"¥ {cur_inv['subtotal']:,}")
+    m3.metric("消費税（10%・四捨五入）", f"¥ {cur_inv['tax']:,}")
+    m4.metric("請求金額（税込）", f"¥ {cur_inv['total']:,}")
+
+    st.dataframe(
+        [
+            {
+                "日付": it["date"],
+                "品名": it["item_name"],
+                "部数": it["copies"],
+                "単価": it["unit_price"],
+                "金額": it["amount_num"],
+                "備考": it["note"],
+            }
+            for it in cur_inv["items"]
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.divider()
+    col_pdf, col_xlsx = st.columns(2)
+    safe_base = f"請求書_{file_suffix}".replace("/", "_").replace("\\", "_")
+
+    with col_pdf:
+        pdf_bytes = generate_invoices_pdf_bytes(
+            invoices_list=target_invoices,
+            billing_date_str=billing_date_str,
+            period_str=period_str,
+            bank_info=bank_info_input,
+            remarks=remarks_input,
+        )
+        st.download_button(
+            label=f"📕 請求書 PDF をダウンロード（{len(target_invoices)} 社分・A4縦）",
+            data=pdf_bytes,
+            file_name=f"{safe_base}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+            type="primary",
+        )
+
+    with col_xlsx:
+        xlsx_bytes = generate_invoices_excel_bytes(
+            invoices_list=target_invoices,
+            billing_date_str=billing_date_str,
+            period_str=period_str,
+            bank_info=bank_info_input,
+            remarks=remarks_input,
+        )
+        st.download_button(
+            label=f"📗 請求書 Excel をダウンロード（{len(target_invoices)} 社分・A4縦）",
+            data=xlsx_bytes,
+            file_name=f"{safe_base}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
