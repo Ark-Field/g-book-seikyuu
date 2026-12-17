@@ -57,28 +57,36 @@ BANK_INFO_PROVISIONAL = (
 
 
 def _get_pocket_config() -> tuple[str, str]:
+    """
+    毎回最新の st.secrets から API キーとベース URL を取得する。
+    """
     api_key = ""
     base_url = "https://app070.at-pocket.com/arkf05_bb"
 
-    if "pocket" in st.secrets:
-        p_sec = st.secrets["pocket"]
-        if isinstance(p_sec, dict):
-            api_key = str(p_sec.get("api_key") or p_sec.get("API_KEY") or "").strip()
-            base_url = str(p_sec.get("base_url") or p_sec.get("BASE_URL") or base_url).strip()
+    try:
+        if "pocket" in st.secrets:
+            p_sec = st.secrets["pocket"]
+            if isinstance(p_sec, dict):
+                api_key = str(p_sec.get("api_key") or p_sec.get("API_KEY") or "").strip()
+                base_url = str(p_sec.get("base_url") or p_sec.get("BASE_URL") or base_url).strip()
 
-    if not api_key:
-        for k in ("ATPOCKET_API_TOKEN", "POCKET_API_KEY", "AT_POCKET_API_KEY", "POCKET_API_KEY_48"):
-            if k in st.secrets and st.secrets[k]:
-                api_key = str(st.secrets[k]).strip()
-                break
+        if not api_key:
+            for k in (
+                "ATPOCKET_API_TOKEN",
+                "POCKET_API_KEY",
+                "AT_POCKET_API_KEY",
+                "POCKET_API_KEY_48",
+            ):
+                if k in st.secrets and st.secrets[k]:
+                    api_key = str(st.secrets[k]).strip()
+                    break
 
-    if "ATPOCKET_BASE_URL" in st.secrets and st.secrets["ATPOCKET_BASE_URL"]:
-        base_url = str(st.secrets["ATPOCKET_BASE_URL"]).strip()
+        if "ATPOCKET_BASE_URL" in st.secrets and st.secrets["ATPOCKET_BASE_URL"]:
+            base_url = str(st.secrets["ATPOCKET_BASE_URL"]).strip()
+    except Exception:
+        pass
 
     return api_key, base_url.rstrip("/")
-
-
-POCKET_API_KEY, POCKET_BASE_URL = _get_pocket_config()
 
 
 # ==========================================
@@ -135,7 +143,10 @@ def check_password():
     st.title("🔒 期間集計 請求書 発行システム")
     pw = st.text_input("パスワードを入力してください", type="password")
     if st.button("ログイン"):
-        correct_pw = st.secrets.get("APP_PASSWORD", "gbook")
+        try:
+            correct_pw = st.secrets.get("APP_PASSWORD", "gbook")
+        except Exception:
+            correct_pw = "gbook"
         if pw == correct_pw:
             st.session_state["authenticated"] = True
             st.rerun()
@@ -287,7 +298,9 @@ def _has_subtable_rows(rec: dict) -> bool:
     return isinstance(raw_sub, list) and len(raw_sub) > 0
 
 
-def _build_date_queries(start_d: date, end_d: date, buffer_days: int = DEFAULT_BUFFER_DAYS) -> list[str]:
+def _build_date_queries(
+    start_d: date, end_d: date, buffer_days: int = DEFAULT_BUFFER_DAYS
+) -> list[str]:
     q_start = start_d.fromordinal(start_d.toordinal() - buffer_days)
     q_end = end_d.fromordinal(end_d.toordinal() + buffer_days)
 
@@ -303,26 +316,27 @@ def _build_date_queries(start_d: date, end_d: date, buffer_days: int = DEFAULT_B
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_filtered_order_records(
+def _fetch_filtered_order_records_cached(
+    api_key: str,
+    base_url: str,
     start_date: date,
     end_date: date,
-    selected_closing: int | None = None,
-    buffer_days: int = DEFAULT_BUFFER_DAYS,
-    max_records: int = MAX_QUERY_RECORDS,
+    selected_closing: int | None,
+    buffer_days: int,
+    max_records: int,
 ) -> tuple[list[dict], str, bool]:
     """
     納期（field-46）に前後バッファを持たせたクエリで絞り込み、
     1,000件の壁を意識して取得する。サブテーブル（field-76）空欄は除外。
-    戻り値: (明細ありレコード一覧, 使用したクエリ, 上限到達フラグ)
     """
-    if not POCKET_API_KEY:
+    if not api_key:
         raise RuntimeError(
             "Secrets に API キーが設定されていません（[pocket] の api_key または ATPOCKET_API_TOKEN を確認してください）。"
         )
 
-    url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
+    url = f"{base_url.rstrip('/')}/api/apps/{APP_ID}/records"
     headers = {
-        "X-At-Pocket-API-Key": POCKET_API_KEY,
+        "X-At-Pocket-API-Key": api_key,
         "Accept": "application/json",
     }
 
@@ -399,6 +413,28 @@ def fetch_filtered_order_records(
             break
 
     return collected[:max_records], matched_base_query, hit_limit
+
+
+def fetch_filtered_order_records(
+    start_date: date,
+    end_date: date,
+    selected_closing: int | None = None,
+    buffer_days: int = DEFAULT_BUFFER_DAYS,
+    max_records: int = MAX_QUERY_RECORDS,
+) -> tuple[list[dict], str, bool]:
+    """
+    毎回最新 st.secrets から API キーとベース URL を取得して呼び出すラッパー。
+    """
+    api_key, base_url = _get_pocket_config()
+    return _fetch_filtered_order_records_cached(
+        api_key=api_key,
+        base_url=base_url,
+        start_date=start_date,
+        end_date=end_date,
+        selected_closing=selected_closing,
+        buffer_days=buffer_days,
+        max_records=max_records,
+    )
 
 
 def combine_item_name(book_title: str, sub_item_name: str) -> str:
