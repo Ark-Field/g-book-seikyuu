@@ -23,7 +23,7 @@ import streamlit as st
 # ==========================================
 # 1. ページ基本設定・定数
 # ==========================================
-st.set_page_config(page_title="期間集計 請求書 発行システム", layout="wide")
+st.set_page_config(page_title="期間集計 請求書・収支管理システム", layout="wide")
 
 APP_ID = 48
 CLOSING_FIELD = "field-106"
@@ -31,6 +31,13 @@ DELIVERY_DATE_FIELD = "field-46"
 SUBTABLE_FIELD = "field-76"
 TARGET_KUBUN_FIELD = "field-76_8"
 TARGET_KUBUN_VALUE = "売上"
+OUTSOURCE_KUBUN_VALUE = "外注"
+PURCHASE_KUBUN_VALUE = "仕入"
+DELIVERY_KUBUN_VALUE = "納品"
+
+VENDOR_FIELD = "field-76_12"
+DEST_FIELD = "field-76_10"
+
 TAX_RATE = Decimal("0.10")
 ITEMS_PER_PAGE = 18
 MAX_QUERY_RECORDS = 1000
@@ -140,7 +147,7 @@ def check_password():
     if st.session_state.get("authenticated", False):
         return True
 
-    st.title("🔒 期間集計 請求書 発行システム")
+    st.title("🔒 期間集計 請求書・収支管理システム")
     pw = st.text_input("パスワードを入力してください", type="password")
     if st.button("ログイン"):
         try:
@@ -192,6 +199,18 @@ def parse_number(val_str):
         return int(f) if f.is_integer() else f
     except ValueError:
         return None
+
+
+def calc_row_amount_int(r_body: dict) -> int:
+    amt_raw = clean_val(r_body.get("field-76_6", ""))
+    amt_num = parse_number(amt_raw)
+    if amt_num is not None:
+        return int(round(amt_num))
+    unit_n = parse_number(r_body.get("field-76_5", ""))
+    copies_n = parse_number(r_body.get("field-76_4", ""))
+    if unit_n is not None and copies_n is not None:
+        return int(round(unit_n * copies_n))
+    return 0
 
 
 def parse_closing_code(val) -> int | None:
@@ -287,15 +306,32 @@ def _parse_response_records(data: dict) -> list[dict]:
         rec_id = extract_record_id(item, rec_body)
         merged = {**item, **rec_body}
         merged["_recordId"] = rec_id
+        merged["_detail_url"] = (
+            f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{rec_id}/detail" if rec_id else ""
+        )
         parsed.append(merged)
     return parsed
 
 
-def _has_subtable_rows(rec: dict) -> bool:
+def _get_subtable_rows(rec: dict) -> list[dict]:
     raw_sub = rec.get(SUBTABLE_FIELD, [])
     if isinstance(raw_sub, dict):
         raw_sub = raw_sub.get("value", raw_sub.get("records", []))
-    return isinstance(raw_sub, list) and len(raw_sub) > 0
+    if not isinstance(raw_sub, list):
+        return []
+
+    rows = []
+    for row_item in raw_sub:
+        if not isinstance(row_item, dict):
+            continue
+        r_body = row_item.get("record", row_item)
+        if isinstance(r_body, dict):
+            rows.append(r_body)
+    return rows
+
+
+def _has_subtable_rows(rec: dict) -> bool:
+    return len(_get_subtable_rows(rec)) > 0
 
 
 def _build_date_queries(
@@ -454,13 +490,14 @@ def build_customer_invoices(
     selected_closing: int | None,
 ) -> dict[str, dict]:
     """
-    期間（start_date〜end_date）と締日グループ（field-106）に基づいて、
+    【タブ1用】期間（start_date〜end_date）と締日グループ（field-106）に基づいて、
     区分（field-76_8）に「売上」を含む明細を顧客（field-11）単位で集計する。
     """
     invoices: dict[str, dict] = {}
 
     for rec in records:
-        if not _has_subtable_rows(rec):
+        rows = _get_subtable_rows(rec)
+        if not rows:
             continue
 
         customer = clean_val(rec.get("field-11", ""))
@@ -474,19 +511,7 @@ def build_customer_invoices(
         book1 = clean_val(rec.get("field-16", ""))
         order_no = clean_val(rec.get("field-2", ""))
 
-        raw_sub = rec.get(SUBTABLE_FIELD, [])
-        if isinstance(raw_sub, dict):
-            raw_sub = raw_sub.get("value", raw_sub.get("records", []))
-        if not isinstance(raw_sub, list):
-            continue
-
-        for row_item in raw_sub:
-            if not isinstance(row_item, dict):
-                continue
-            r_body = row_item.get("record", row_item)
-            if not isinstance(r_body, dict):
-                continue
-
+        for r_body in rows:
             kubun = clean_val(r_body.get(TARGET_KUBUN_FIELD, "")).strip().strip("\u3000")
             if TARGET_KUBUN_VALUE not in kubun:
                 continue
@@ -498,16 +523,7 @@ def build_customer_invoices(
             if not (start_date <= d_obj <= end_date):
                 continue
 
-            amt_raw = clean_val(r_body.get("field-76_6", ""))
-            amt_num = parse_number(amt_raw)
-            if amt_num is None:
-                unit_n = parse_number(r_body.get("field-76_5", ""))
-                copies_n = parse_number(r_body.get("field-76_4", ""))
-                if unit_n is not None and copies_n is not None:
-                    amt_num = int(round(unit_n * copies_n))
-                else:
-                    amt_num = 0
-
+            amt_int = calc_row_amount_int(r_body)
             note_val = clean_val(r_body.get("field-76_3", ""))
             if not note_val and order_no:
                 note_val = f"受注:{order_no}"
@@ -529,11 +545,11 @@ def build_customer_invoices(
                     "item_name": combine_item_name(book1, r_body.get("field-76_2", "")),
                     "copies": clean_val(r_body.get("field-76_4", "")),
                     "unit_price": clean_val(r_body.get("field-76_5", "")),
-                    "amount_num": int(round(amt_num)),
+                    "amount_num": amt_int,
                     "note": note_val,
                 }
             )
-            invoices[customer]["subtotal"] += int(round(amt_num))
+            invoices[customer]["subtotal"] += amt_int
 
     for cust_name, inv in invoices.items():
         inv["items"].sort(key=lambda x: (x["date_obj"], x["item_name"]))
@@ -542,6 +558,351 @@ def build_customer_invoices(
         inv["total"] = total_val
 
     return dict(sorted(invoices.items(), key=lambda kv: kv[0]))
+
+
+def build_profit_loss_summary(
+    records: list[dict],
+    start_date: date,
+    end_date: date,
+    selected_closing: int | None,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """
+    【タブ2用】期間と締日グループに基づき、区分「売上」「外注」「仕入」を集計する。
+    戻り値:
+      1. 顧客別収支一覧（得意先 field-11 基準）
+      2. 外注/仕入先別集計一覧（field-76_12 基準）
+      3. 納品先別集計一覧（field-76_10 基準）
+    """
+    by_customer: dict[str, dict] = {}
+    by_vendor: dict[str, dict] = {}
+    by_dest: dict[str, dict] = {}
+
+    for rec in records:
+        rows = _get_subtable_rows(rec)
+        if not rows:
+            continue
+
+        customer = clean_val(rec.get("field-11", "")) or "（得意先未設定）"
+        closing_code = parse_closing_code(rec.get(CLOSING_FIELD, ""))
+        if selected_closing is not None and closing_code != selected_closing:
+            continue
+
+        for r_body in rows:
+            kubun = clean_val(r_body.get(TARGET_KUBUN_FIELD, "")).strip().strip("\u3000")
+            is_sales = TARGET_KUBUN_VALUE in kubun
+            is_outsource = OUTSOURCE_KUBUN_VALUE in kubun
+            is_purchase = PURCHASE_KUBUN_VALUE in kubun
+
+            if not (is_sales or is_outsource or is_purchase):
+                continue
+
+            d_raw = clean_val(r_body.get("field-76_1", ""))
+            d_obj = parse_item_date(d_raw)
+            if d_obj is None or not (start_date <= d_obj <= end_date):
+                continue
+
+            amt_int = calc_row_amount_int(r_body)
+            vendor_name = clean_val(r_body.get(VENDOR_FIELD, "")) or "（外注/仕入先未設定）"
+            dest_name = clean_val(r_body.get(DEST_FIELD, "")) or "（納品先未設定）"
+
+            # 1. 顧客別収支
+            if customer not in by_customer:
+                by_customer[customer] = {
+                    "得意先": customer,
+                    "売上": 0,
+                    "外注費": 0,
+                    "仕入高": 0,
+                    "明細件数": 0,
+                }
+            if is_sales:
+                by_customer[customer]["売上"] += amt_int
+            if is_outsource:
+                by_customer[customer]["外注費"] += amt_int
+            if is_purchase:
+                by_customer[customer]["仕入高"] += amt_int
+            by_customer[customer]["明細件数"] += 1
+
+            # 2. 外注/仕入先別（field-76_12）
+            if is_outsource or is_purchase:
+                if vendor_name not in by_vendor:
+                    by_vendor[vendor_name] = {
+                        "外注/仕入先": vendor_name,
+                        "外注費": 0,
+                        "仕入高": 0,
+                        "合計": 0,
+                        "件数": 0,
+                    }
+                if is_outsource:
+                    by_vendor[vendor_name]["外注費"] += amt_int
+                if is_purchase:
+                    by_vendor[vendor_name]["仕入高"] += amt_int
+                by_vendor[vendor_name]["合計"] = (
+                    by_vendor[vendor_name]["外注費"] + by_vendor[vendor_name]["仕入高"]
+                )
+                by_vendor[vendor_name]["件数"] += 1
+
+            # 3. 納品先別（field-76_10）
+            if dest_name not in by_dest:
+                by_dest[dest_name] = {
+                    "納品先": dest_name,
+                    "売上": 0,
+                    "外注費": 0,
+                    "仕入高": 0,
+                    "件数": 0,
+                }
+            if is_sales:
+                by_dest[dest_name]["売上"] += amt_int
+            if is_outsource:
+                by_dest[dest_name]["外注費"] += amt_int
+            if is_purchase:
+                by_dest[dest_name]["仕入高"] += amt_int
+            by_dest[dest_name]["件数"] += 1
+
+    customer_rows = []
+    for cust_name in sorted(by_customer.keys()):
+        d = by_customer[cust_name]
+        sales = d["売上"]
+        out_cost = d["外注費"]
+        pur_cost = d["仕入高"]
+        total_cost = out_cost + pur_cost
+        gross_profit = sales - total_cost
+        margin_pct = round((gross_profit / sales) * 100, 1) if sales > 0 else 0.0
+        customer_rows.append(
+            {
+                "得意先": cust_name,
+                "売上": sales,
+                "外注費": out_cost,
+                "仕入高": pur_cost,
+                "外注＋仕入計": total_cost,
+                "粗利": gross_profit,
+                "粗利率(%)": margin_pct,
+                "明細件数": d["明細件数"],
+            }
+        )
+
+    vendor_rows = [by_vendor[k] for k in sorted(by_vendor.keys())]
+    dest_rows = [by_dest[k] for k in sorted(by_dest.keys())]
+
+    return customer_rows, vendor_rows, dest_rows
+
+
+def build_unbilled_delivery_checks(
+    records: list[dict],
+    start_date: date | None,
+    end_date: date | None,
+    selected_closing: int | None,
+    filter_by_period: bool = True,
+) -> list[dict]:
+    """
+    【タブ3用】区分「納品」の明細があるのに、同一レコード（および同一品名）に
+    区分「売上」の明細が見当たらないものを抽出する。
+    """
+    unbilled_list: list[dict] = []
+
+    for rec in records:
+        rows = _get_subtable_rows(rec)
+        if not rows:
+            continue
+
+        closing_code = parse_closing_code(rec.get(CLOSING_FIELD, ""))
+        if selected_closing is not None and closing_code != selected_closing:
+            continue
+
+        customer = clean_val(rec.get("field-11", "")) or "（得意先未設定）"
+        order_no = clean_val(rec.get("field-2", ""))
+        book1 = clean_val(rec.get("field-16", ""))
+        detail_url = rec.get("_detail_url", "")
+
+        sales_names = set()
+        has_any_sales = False
+        delivery_rows = []
+
+        for r_body in rows:
+            kubun = clean_val(r_body.get(TARGET_KUBUN_FIELD, "")).strip().strip("\u3000")
+            sub_item = clean_val(r_body.get("field-76_2", ""))
+            full_item = combine_item_name(book1, sub_item)
+
+            if TARGET_KUBUN_VALUE in kubun:
+                has_any_sales = True
+                if full_item:
+                    sales_names.add(full_item)
+                if sub_item:
+                    sales_names.add(sub_item)
+
+            if DELIVERY_KUBUN_VALUE in kubun:
+                d_raw = clean_val(r_body.get("field-76_1", ""))
+                d_obj = parse_item_date(d_raw)
+                if filter_by_period and start_date and end_date:
+                    if d_obj is None or not (start_date <= d_obj <= end_date):
+                        continue
+                delivery_rows.append(
+                    {
+                        "date_obj": d_obj,
+                        "date_str": d_obj.strftime("%Y/%m/%d") if d_obj else (d_raw or "日付未入力"),
+                        "full_item": full_item or "（品名未設定）",
+                        "sub_item": sub_item,
+                        "copies": clean_val(r_body.get("field-76_4", "")),
+                        "amount_num": calc_row_amount_int(r_body),
+                        "dest_name": clean_val(r_body.get(DEST_FIELD, "")),
+                        "note": clean_val(r_body.get("field-76_3", "")),
+                    }
+                )
+
+        for d_row in delivery_rows:
+            matched_sales = (d_row["full_item"] in sales_names) or (
+                d_row["sub_item"] and d_row["sub_item"] in sales_names
+            )
+            if not matched_sales:
+                reason = (
+                    "同レコード内に「売上」明細なし"
+                    if not has_any_sales
+                    else "同レコードに別品名の「売上」あり／該当品名の「売上」なし"
+                )
+                unbilled_list.append(
+                    {
+                        "納品日": d_row["date_str"],
+                        "得意先": customer,
+                        "受注番号": order_no,
+                        "品名": d_row["full_item"],
+                        "部数": d_row["copies"],
+                        "納品行金額": d_row["amount_num"],
+                        "納品先": d_row["dest_name"],
+                        "摘要": d_row["note"],
+                        "判定メモ": reason,
+                        "詳細URL": detail_url,
+                        "_sort_date": d_row["date_obj"] or date.min,
+                    }
+                )
+
+    unbilled_list.sort(key=lambda x: (x["_sort_date"], x["得意先"], x["受注番号"]), reverse=True)
+    return unbilled_list
+
+
+def generate_summary_excel_bytes(
+    customer_rows: list[dict],
+    vendor_rows: list[dict],
+    dest_rows: list[dict],
+    period_str: str,
+    closing_label: str,
+) -> bytes:
+    """
+    【タブ2用】外注/仕入・収支集計表を Excel（.xlsx）で出力する。
+    """
+    wb = openpyxl.Workbook()
+
+    font_title = Font(name="Meiryo UI", size=13, bold=True, color="1E3A8A")
+    font_sub = Font(name="Meiryo UI", size=9, bold=True, color="334155")
+    font_hdr = Font(name="Meiryo UI", size=9, bold=True, color="FFFFFF")
+    font_data = Font(name="Meiryo UI", size=9, bold=False, color="0F172A")
+    font_tot = Font(name="Meiryo UI", size=9.5, bold=True, color="1E3A8A")
+
+    fill_hdr = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    fill_tot = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+    thin = Side(border_style="thin", color="CBD5E1")
+    med = Side(border_style="medium", color="1E3A8A")
+
+    def write_table_sheet(ws, sheet_title: str, rows: list[dict], col_widths: dict[str, float]):
+        ws.title = sheet_title
+        ws.views.sheetView[0].showGridLines = True
+        for col_l, w in col_widths.items():
+            ws.column_dimensions[col_l].width = w
+
+        ws.cell(1, 1, f"{sheet_title}（締日：{closing_label} ／ 期間：{period_str}）").font = font_title
+        ws.row_dimensions[1].height = 22
+        ws.cell(2, 1, "※金額は税抜集計ベース").font = font_sub
+        ws.row_dimensions[2].height = 16
+
+        if not rows:
+            ws.cell(4, 1, "該当データがありません。").font = font_data
+            return
+
+        headers = list(rows[0].keys())
+        hdr_row = 4
+        ws.row_dimensions[hdr_row].height = 20
+        for c_i, h_name in enumerate(headers, start=1):
+            c = ws.cell(hdr_row, c_i, h_name)
+            c.font = font_hdr
+            c.fill = fill_hdr
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border = Border(top=med, bottom=med, left=thin, right=thin)
+
+        for r_offset, r_dict in enumerate(rows):
+            r_idx = hdr_row + 1 + r_offset
+            ws.row_dimensions[r_idx].height = 18
+            for c_i, h_name in enumerate(headers, start=1):
+                val = r_dict[h_name]
+                cell = ws.cell(r_idx, c_i, val)
+                cell.font = font_data
+                cell.border = Border(top=thin, bottom=thin, left=thin, right=thin)
+                if isinstance(val, int) and h_name != "明細件数" and h_name != "件数":
+                    cell.number_format = "#,##0"
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                elif isinstance(val, float):
+                    cell.number_format = "0.0"
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                elif isinstance(val, int):
+                    cell.number_format = "#,##0"
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+
+        # 合計行
+        tot_row = hdr_row + 1 + len(rows)
+        ws.row_dimensions[tot_row].height = 20
+        for c_i, h_name in enumerate(headers, start=1):
+            if c_i == 1:
+                val_t = "合計"
+            elif h_name == "粗利率(%)":
+                tot_sales = sum(int(x.get("売上", 0)) for x in rows)
+                tot_gp = sum(int(x.get("粗利", 0)) for x in rows)
+                val_t = round((tot_gp / tot_sales) * 100, 1) if tot_sales > 0 else 0.0
+            elif all(isinstance(x.get(h_name), (int, float)) for x in rows):
+                s_val = sum(x.get(h_name, 0) for x in rows)
+                val_t = int(round(s_val)) if isinstance(s_val, float) and h_name != "粗利率(%)" else s_val
+            else:
+                val_t = ""
+
+            cell = ws.cell(tot_row, c_i, val_t)
+            cell.font = font_tot
+            cell.fill = fill_tot
+            cell.border = Border(top=med, bottom=med, left=thin, right=thin)
+            if isinstance(val_t, int):
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif isinstance(val_t, float):
+                cell.number_format = "0.0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left" if c_i == 1 else "center", vertical="center")
+
+    ws1 = wb.active
+    write_table_sheet(
+        ws1,
+        "顧客別収支集計表",
+        customer_rows,
+        {"A": 30, "B": 14, "C": 14, "D": 14, "E": 15, "F": 14, "G": 12, "H": 10},
+    )
+
+    ws2 = wb.create_sheet()
+    write_table_sheet(
+        ws2,
+        "外注仕入先別集計",
+        vendor_rows,
+        {"A": 28, "B": 14, "C": 14, "D": 15, "E": 10},
+    )
+
+    ws3 = wb.create_sheet()
+    write_table_sheet(
+        ws3,
+        "納品先別集計",
+        dest_rows,
+        {"A": 28, "B": 14, "C": 14, "D": 14, "E": 10},
+    )
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return out.getvalue()
 
 
 # ==========================================
@@ -1045,13 +1406,13 @@ def generate_invoices_excel_bytes(
 
 
 # ==========================================
-# 7. メイン UI
+# 7. メイン UI（タブ1・タブ2・タブ3）
 # ==========================================
 def main():
     if not check_password():
         return
 
-    st.title("🧾 期間集計 請求書 発行システム（APPID: 48）")
+    st.title("🧾 期間集計 請求書・収支管理システム（APPID: 48）")
 
     today_d = date.today()
     default_start, default_end = compute_closing_period(today_d.year, today_d.month, 99)
@@ -1123,99 +1484,229 @@ def main():
             f"取得件数が上限（{MAX_QUERY_RECORDS} 件）に達しました。対象期間を短くするか、締日グループ・検索バッファを調整してください。"
         )
 
-    invoices_dict = build_customer_invoices(
-        records=all_records,
-        start_date=start_date_val,
-        end_date=end_date_val,
-        selected_closing=selected_closing_code,
-    )
-
     period_str = f"{start_date_val.strftime('%Y/%m/%d')} 〜 {end_date_val.strftime('%Y/%m/%d')}"
 
-    if not invoices_dict:
-        st.warning(
-            f"指定条件（締日: {selected_closing_label} / 期間: {period_str} / 区分: {TARGET_KUBUN_VALUE}）に該当する請求対象データがありません。"
-        )
-        return
-
-    customer_names = list(invoices_dict.keys())
-    output_mode = st.radio(
-        "出力対象",
-        ["選択した1得意先のみ", f"この締日グループの全得意先一括（{len(customer_names)} 社）"],
-        horizontal=True,
-    )
-
-    selected_customer = st.selectbox("得意先を選択", customer_names)
-
-    if output_mode.startswith("選択した1得意先のみ"):
-        target_invoices = [invoices_dict[selected_customer]]
-        file_suffix = selected_customer
-    else:
-        target_invoices = list(invoices_dict.values())
-        file_suffix = f"一括_{selected_closing_label}_{start_date_val.strftime('%Y%m%d')}_{end_date_val.strftime('%Y%m%d')}"
-
-    cur_inv = invoices_dict[selected_customer]
-    st.subheader(f"📋 請求プレビュー：{selected_customer} 御中")
-    st.caption(f"対象期間：{period_str} ／ 下記の通りご請求いたします。")
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("売上明細件数", f"{len(cur_inv['items'])} 件")
-    m2.metric("税抜き合計", f"¥ {cur_inv['subtotal']:,}")
-    m3.metric("消費税（10%・四捨五入）", f"¥ {cur_inv['tax']:,}")
-    m4.metric("請求金額（税込）", f"¥ {cur_inv['total']:,}")
-
-    st.dataframe(
+    tab1, tab2, tab3 = st.tabs(
         [
-            {
-                "日付": it["date"],
-                "品名": it["item_name"],
-                "部数": it["copies"],
-                "単価": it["unit_price"],
-                "金額": it["amount_num"],
-                "備考": it["note"],
-            }
-            for it in cur_inv["items"]
-        ],
-        use_container_width=True,
-        hide_index=True,
+            "📄 タブ1：請求書発行",
+            "📊 タブ2：外注/仕入・収支集計表",
+            "🔍 タブ3：納品済・未請求チェック",
+        ]
     )
 
-    st.divider()
-    col_pdf, col_xlsx = st.columns(2)
-    safe_base = f"請求書_{file_suffix}".replace("/", "_").replace("\\", "_")
-
-    with col_pdf:
-        pdf_bytes = generate_invoices_pdf_bytes(
-            invoices_list=target_invoices,
-            billing_date_str=billing_date_str,
-            period_str=period_str,
-            bank_info=bank_info_input,
-            remarks=remarks_input,
-        )
-        st.download_button(
-            label=f"📕 請求書 PDF をダウンロード（{len(target_invoices)} 社分・A4縦）",
-            data=pdf_bytes,
-            file_name=f"{safe_base}.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-            type="primary",
+    # ------------------------------------------
+    # タブ1：請求書発行
+    # ------------------------------------------
+    with tab1:
+        invoices_dict = build_customer_invoices(
+            records=all_records,
+            start_date=start_date_val,
+            end_date=end_date_val,
+            selected_closing=selected_closing_code,
         )
 
-    with col_xlsx:
-        xlsx_bytes = generate_invoices_excel_bytes(
-            invoices_list=target_invoices,
-            billing_date_str=billing_date_str,
-            period_str=period_str,
-            bank_info=bank_info_input,
-            remarks=remarks_input,
+        if not invoices_dict:
+            st.warning(
+                f"指定条件（締日: {selected_closing_label} / 期間: {period_str} / 区分: {TARGET_KUBUN_VALUE}）に該当する請求対象データがありません。"
+            )
+        else:
+            customer_names = list(invoices_dict.keys())
+            output_mode = st.radio(
+                "出力対象",
+                ["選択した1得意先のみ", f"この締日グループの全得意先一括（{len(customer_names)} 社）"],
+                horizontal=True,
+                key="tab1_output_mode",
+            )
+
+            selected_customer = st.selectbox("得意先を選択", customer_names, key="tab1_selected_customer")
+
+            if output_mode.startswith("選択した1得意先のみ"):
+                target_invoices = [invoices_dict[selected_customer]]
+                file_suffix = selected_customer
+            else:
+                target_invoices = list(invoices_dict.values())
+                file_suffix = f"一括_{selected_closing_label}_{start_date_val.strftime('%Y%m%d')}_{end_date_val.strftime('%Y%m%d')}"
+
+            cur_inv = invoices_dict[selected_customer]
+            st.subheader(f"📋 請求プレビュー：{selected_customer} 御中")
+            st.caption(f"対象期間：{period_str} ／ 下記の通りご請求いたします。")
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("売上明細件数", f"{len(cur_inv['items'])} 件")
+            m2.metric("税抜き合計", f"¥ {cur_inv['subtotal']:,}")
+            m3.metric("消費税（10%・四捨五入）", f"¥ {cur_inv['tax']:,}")
+            m4.metric("請求金額（税込）", f"¥ {cur_inv['total']:,}")
+
+            st.dataframe(
+                [
+                    {
+                        "日付": it["date"],
+                        "品名": it["item_name"],
+                        "部数": it["copies"],
+                        "単価": it["unit_price"],
+                        "金額": it["amount_num"],
+                        "備考": it["note"],
+                    }
+                    for it in cur_inv["items"]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            st.divider()
+            col_pdf, col_xlsx = st.columns(2)
+            safe_base = f"請求書_{file_suffix}".replace("/", "_").replace("\\", "_")
+
+            with col_pdf:
+                pdf_bytes = generate_invoices_pdf_bytes(
+                    invoices_list=target_invoices,
+                    billing_date_str=billing_date_str,
+                    period_str=period_str,
+                    bank_info=bank_info_input,
+                    remarks=remarks_input,
+                )
+                st.download_button(
+                    label=f"📕 請求書 PDF をダウンロード（{len(target_invoices)} 社分・A4縦）",
+                    data=pdf_bytes,
+                    file_name=f"{safe_base}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                    type="primary",
+                )
+
+            with col_xlsx:
+                xlsx_bytes = generate_invoices_excel_bytes(
+                    invoices_list=target_invoices,
+                    billing_date_str=billing_date_str,
+                    period_str=period_str,
+                    bank_info=bank_info_input,
+                    remarks=remarks_input,
+                )
+                st.download_button(
+                    label=f"📗 請求書 Excel をダウンロード（{len(target_invoices)} 社分・A4縦）",
+                    data=xlsx_bytes,
+                    file_name=f"{safe_base}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+
+    # ------------------------------------------
+    # タブ2：外注/仕入・収支集計表
+    # ------------------------------------------
+    with tab2:
+        st.subheader(f"📊 外注/仕入・収支集計表（締日: {selected_closing_label} ／ 期間: {period_str}）")
+        st.caption("区分「売上」「外注」「仕入」を対象に、得意先（field-11）別の収支および外注/仕入先（field-76_12）・納品先（field-76_10）を集計します（税抜）。")
+
+        customer_rows, vendor_rows, dest_rows = build_profit_loss_summary(
+            records=all_records,
+            start_date=start_date_val,
+            end_date=end_date_val,
+            selected_closing=selected_closing_code,
         )
-        st.download_button(
-            label=f"📗 請求書 Excel をダウンロード（{len(target_invoices)} 社分・A4縦）",
-            data=xlsx_bytes,
-            file_name=f"{safe_base}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+
+        if not customer_rows and not vendor_rows:
+            st.warning("指定条件に該当する「売上」「外注」「仕入」の明細データがありません。")
+        else:
+            tot_sales = sum(r["売上"] for r in customer_rows)
+            tot_out = sum(r["外注費"] for r in customer_rows)
+            tot_pur = sum(r["仕入高"] for r in customer_rows)
+            tot_cost = tot_out + tot_pur
+            tot_gp = tot_sales - tot_cost
+            tot_margin = round((tot_gp / tot_sales) * 100, 1) if tot_sales > 0 else 0.0
+
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("合計 売上", f"¥ {tot_sales:,}")
+            k2.metric("合計 外注費", f"¥ {tot_out:,}")
+            k3.metric("合計 仕入高", f"¥ {tot_pur:,}")
+            k4.metric("合計 粗利", f"¥ {tot_gp:,}")
+            k5.metric("全体 粗利率", f"{tot_margin:.1f}%")
+
+            st.markdown("#### 1. 顧客別 収支計算表（得意先：field-11）")
+            st.dataframe(customer_rows, use_container_width=True, hide_index=True)
+
+            sub_t1, sub_t2 = st.tabs(["外注/仕入先別 集計（field-76_12）", "納品先別 集計（field-76_10）"])
+            with sub_t1:
+                if vendor_rows:
+                    st.dataframe(vendor_rows, use_container_width=True, hide_index=True)
+                else:
+                    st.info("該当する「外注」「仕入」明細がありません。")
+            with sub_t2:
+                if dest_rows:
+                    st.dataframe(dest_rows, use_container_width=True, hide_index=True)
+                else:
+                    st.info("該当する納品先明細がありません。")
+
+            sum_xlsx_bytes = generate_summary_excel_bytes(
+                customer_rows=customer_rows,
+                vendor_rows=vendor_rows,
+                dest_rows=dest_rows,
+                period_str=period_str,
+                closing_label=selected_closing_label,
+            )
+            sum_fname = f"収支集計表_{selected_closing_label}_{start_date_val.strftime('%Y%m%d')}_{end_date_val.strftime('%Y%m%d')}.xlsx"
+            st.download_button(
+                label="📗 収支集計表 Excel をダウンロード（顧客別・外注仕入先別・納品先別）",
+                data=sum_xlsx_bytes,
+                file_name=sum_fname,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                type="primary",
+            )
+
+    # ------------------------------------------
+    # タブ3：納品済・未請求チェック
+    # ------------------------------------------
+    with tab3:
+        st.subheader("🔍 納品済・未請求チェック")
+        st.caption("区分「納品」の明細があるにもかかわらず、同一レコード（および同一品名）に区分「売上」が見当たらない明細を抽出します。")
+
+        filter_by_period_chk = st.checkbox(
+            f"集計期間（{period_str}）内の納品日（field-76_1）に絞る",
+            value=True,
+            key="tab3_period_filter",
         )
+
+        unbilled_rows = build_unbilled_delivery_checks(
+            records=all_records,
+            start_date=start_date_val,
+            end_date=end_date_val,
+            selected_closing=selected_closing_code,
+            filter_by_period=filter_by_period_chk,
+        )
+
+        if not unbilled_rows:
+            st.success("納品済にもかかわらず「売上」明細が見つからない要確認データは 0 件です。")
+        else:
+            u1, u2 = st.columns(2)
+            u1.metric("未請求候補 件数", f"{len(unbilled_rows)} 件")
+            u2.metric("納品行 金額合計（参考）", f"¥ {sum(r['納品行金額'] for r in unbilled_rows):,}")
+
+            st.dataframe(
+                [
+                    {
+                        "納品日": r["納品日"],
+                        "得意先": r["得意先"],
+                        "受注番号": r["受注番号"],
+                        "品名": r["品名"],
+                        "部数": r["部数"],
+                        "納品行金額": r["納品行金額"],
+                        "納品先": r["納品先"],
+                        "摘要": r["摘要"],
+                        "判定メモ": r["判定メモ"],
+                    }
+                    for r in unbilled_rows
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            links_with_url = [r for r in unbilled_rows if r["詳細URL"]]
+            if links_with_url:
+                st.markdown("#### ＠ポケット対象レコードリンク")
+                for r in links_with_url[:20]:
+                    st.markdown(
+                        f"- [{r['受注番号'] or 'レコード'}｜{r['得意先']}｜{r['品名']}（{r['納品日']}）]({r['詳細URL']})"
+                    )
 
 
 if __name__ == "__main__":
