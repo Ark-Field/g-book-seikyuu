@@ -12,7 +12,6 @@ from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.pagebreak import Break
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
@@ -1600,39 +1599,18 @@ def main():
         st.subheader(f"📊 外注/仕入・収支集計表（締日: {selected_closing_label} ／ 期間: {period_str}）")
         st.caption("区分「売上」「外注」「仕入」を対象に、得意先（field-11）別の収支および外注/仕入先（field-76_12）・納品先（field-76_10）を集計します（税抜）。")
 
-        strict_cost_period = st.checkbox(
-            f"外注・仕入も集計期間（{period_str}）内の日付（field-76_1）に絞る（外す場合は日付空欄・期間外も集計）",
+        only_in_period_cost = st.checkbox(
+            f"外注・仕入も集計期間（{period_str}）内の日付（field-76_1）に限定する（チェックなし＝期間外・空欄も集計）",
             value=False,
             key="tab2_strict_cost_period",
         )
-
-        with st.expander("🔧 外注・仕入の切り分け（取得データの区分 field-76_8 と日付状況）", expanded=False):
-            kubun_counts: dict[str, int] = {}
-            empty_date_cost: dict[str, int] = {}
-            out_of_period_cost: dict[str, int] = {}
-
-            for rec in all_records:
-                for r_body in _get_subtable_rows(rec):
-                    kb = clean_val(r_body.get(TARGET_KUBUN_FIELD, "")) or "（空欄）"
-                    kubun_counts[kb] = kubun_counts.get(kb, 0) + 1
-                    if OUTSOURCE_KUBUN_VALUE in kb or PURCHASE_KUBUN_VALUE in kb:
-                        d_raw = clean_val(r_body.get("field-76_1", ""))
-                        d_obj = parse_item_date(d_raw)
-                        if d_obj is None:
-                            empty_date_cost[kb] = empty_date_cost.get(kb, 0) + 1
-                        elif not (start_date_val <= d_obj <= end_date_val):
-                            out_of_period_cost[kb] = out_of_period_cost.get(kb, 0) + 1
-
-            st.write("取得レコード内の区分（field-76_8）内訳:", kubun_counts)
-            st.write("外注/仕入のうち field-76_1 が空欄の件数:", empty_date_cost)
-            st.write(f"外注/仕入のうち field-76_1 が期間外（{period_str}）の件数:", out_of_period_cost)
 
         customer_rows, vendor_rows, dest_rows = build_profit_loss_summary(
             records=all_records,
             start_date=start_date_val,
             end_date=end_date_val,
             selected_closing=selected_closing_code,
-            strict_period_for_cost=strict_cost_period,
+            strict_period_for_cost=only_in_period_cost,
         )
 
         if not customer_rows and not vendor_rows:
