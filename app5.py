@@ -1,6 +1,5 @@
 import calendar
 import io
-import math
 import os
 import urllib.request
 from datetime import date
@@ -28,11 +27,14 @@ st.set_page_config(page_title="期間集計 請求書 発行システム", layou
 
 APP_ID = 48
 CLOSING_FIELD = "field-106"
+DELIVERY_DATE_FIELD = "field-46"
 SUBTABLE_FIELD = "field-76"
 TARGET_KUBUN_FIELD = "field-76_8"
 TARGET_KUBUN_VALUE = "売上"
 TAX_RATE = Decimal("0.10")
 ITEMS_PER_PAGE = 18
+MAX_QUERY_RECORDS = 1000
+DEFAULT_BUFFER_DAYS = 14
 
 CLOSING_OPTIONS = [
     ("すべて", None),
@@ -53,14 +55,30 @@ BANK_INFO_PROVISIONAL = (
     "【振込先（暫定）】〇〇銀行 △△支店（普通）1234567 口座名義：カ）ジーブック"
 )
 
-if "pocket" in st.secrets:
-    POCKET_API_KEY = st.secrets["pocket"].get("api_key", "")
-    POCKET_BASE_URL = st.secrets["pocket"].get(
-        "base_url", "https://app070.at-pocket.com/arkf05_bb"
-    )
-else:
-    POCKET_API_KEY = st.secrets.get("ATPOCKET_API_TOKEN", "")
-    POCKET_BASE_URL = "https://app070.at-pocket.com/arkf05_bb"
+
+def _get_pocket_config() -> tuple[str, str]:
+    api_key = ""
+    base_url = "https://app070.at-pocket.com/arkf05_bb"
+
+    if "pocket" in st.secrets:
+        p_sec = st.secrets["pocket"]
+        if isinstance(p_sec, dict):
+            api_key = str(p_sec.get("api_key") or p_sec.get("API_KEY") or "").strip()
+            base_url = str(p_sec.get("base_url") or p_sec.get("BASE_URL") or base_url).strip()
+
+    if not api_key:
+        for k in ("ATPOCKET_API_TOKEN", "POCKET_API_KEY", "AT_POCKET_API_KEY", "POCKET_API_KEY_48"):
+            if k in st.secrets and st.secrets[k]:
+                api_key = str(st.secrets[k]).strip()
+                break
+
+    if "ATPOCKET_BASE_URL" in st.secrets and st.secrets["ATPOCKET_BASE_URL"]:
+        base_url = str(st.secrets["ATPOCKET_BASE_URL"]).strip()
+
+    return api_key, base_url.rstrip("/")
+
+
+POCKET_API_KEY, POCKET_BASE_URL = _get_pocket_config()
 
 
 # ==========================================
@@ -198,14 +216,11 @@ def parse_item_date(val_str: str) -> date | None:
     return None
 
 
-def compute_closing_period(ref_year: int, ref_month: int, closing_code: int | None) -> tuple[date, date]:
+def compute_closing_period(
+    ref_year: int, ref_month: int, closing_code: int | None
+) -> tuple[date, date]:
     """
     指定年・月と締日コード（10/15/20/99）から対象期間（開始日, 終了日）を計算する。
-    例:
-      - 99（月末）: ref_year/ref_month の 1日 〜 末日
-      - 20（20日）: 前月21日 〜 当月20日
-      - 15（15日）: 前月16日 〜 当月15日
-      - 10（10日）: 前月11日 〜 当月10日
     """
     if closing_code is None or closing_code == 99:
         last_day = calendar.monthrange(ref_year, ref_month)[1]
@@ -265,13 +280,45 @@ def _parse_response_records(data: dict) -> list[dict]:
     return parsed
 
 
+def _has_subtable_rows(rec: dict) -> bool:
+    raw_sub = rec.get(SUBTABLE_FIELD, [])
+    if isinstance(raw_sub, dict):
+        raw_sub = raw_sub.get("value", raw_sub.get("records", []))
+    return isinstance(raw_sub, list) and len(raw_sub) > 0
+
+
+def _build_date_queries(start_d: date, end_d: date, buffer_days: int = DEFAULT_BUFFER_DAYS) -> list[str]:
+    q_start = start_d.fromordinal(start_d.toordinal() - buffer_days)
+    q_end = end_d.fromordinal(end_d.toordinal() + buffer_days)
+
+    iso_s, iso_e = q_start.strftime("%Y-%m-%d"), q_end.strftime("%Y-%m-%d")
+    sl_s, sl_e = q_start.strftime("%Y/%m/%d"), q_end.strftime("%Y/%m/%d")
+
+    return [
+        f'{DELIVERY_DATE_FIELD} >= "{iso_s}" and {DELIVERY_DATE_FIELD} <= "{iso_e}" order by {DELIVERY_DATE_FIELD} desc',
+        f'{DELIVERY_DATE_FIELD} >= "{sl_s}" and {DELIVERY_DATE_FIELD} <= "{sl_e}" order by {DELIVERY_DATE_FIELD} desc',
+        f'{DELIVERY_DATE_FIELD} >= "{iso_s}" and {DELIVERY_DATE_FIELD} <= "{iso_e}"',
+        f'{DELIVERY_DATE_FIELD} >= "{sl_s}" and {DELIVERY_DATE_FIELD} <= "{sl_e}"',
+    ]
+
+
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_all_order_records(max_records: int = 1000) -> list[dict]:
+def fetch_filtered_order_records(
+    start_date: date,
+    end_date: date,
+    selected_closing: int | None = None,
+    buffer_days: int = DEFAULT_BUFFER_DAYS,
+    max_records: int = MAX_QUERY_RECORDS,
+) -> tuple[list[dict], str, bool]:
     """
-    ＠ポケット（APP_ID=48）から全レコードを取得する。
+    納期（field-46）に前後バッファを持たせたクエリで絞り込み、
+    1,000件の壁を意識して取得する。サブテーブル（field-76）空欄は除外。
+    戻り値: (明細ありレコード一覧, 使用したクエリ, 上限到達フラグ)
     """
     if not POCKET_API_KEY:
-        raise RuntimeError("Secrets に [pocket] api_key が設定されていません。")
+        raise RuntimeError(
+            "Secrets に API キーが設定されていません（[pocket] の api_key または ATPOCKET_API_TOKEN を確認してください）。"
+        )
 
     url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
     headers = {
@@ -279,35 +326,79 @@ def fetch_all_order_records(max_records: int = 1000) -> list[dict]:
         "Accept": "application/json",
     }
 
-    all_recs = []
+    candidate_queries = _build_date_queries(start_date, end_date, buffer_days=buffer_days)
+
+    closing_clauses = [""]
+    if selected_closing is not None:
+        closing_clauses = [
+            f" and {CLOSING_FIELD} = {selected_closing}",
+            f' and {CLOSING_FIELD} = "{selected_closing}"',
+            "",
+        ]
+
+    matched_base_query = ""
+    first_batch: list[dict] = []
+
+    for base_q in candidate_queries:
+        for c_clause in closing_clauses:
+            test_q = f"{base_q}{c_clause} limit 100 offset 0"
+            resp = requests.get(url, headers=headers, params={"query": test_q}, timeout=25)
+            if resp.status_code == 200:
+                batch = _parse_response_records(resp.json())
+                if batch:
+                    matched_base_query = f"{base_q}{c_clause}"
+                    first_batch = batch
+                    break
+        if matched_base_query:
+            break
+
+    if not matched_base_query:
+        for fb_q in ["order by Id desc", ""]:
+            test_q = f"{fb_q} limit 100 offset 0".strip()
+            resp = requests.get(url, headers=headers, params={"query": test_q}, timeout=25)
+            if resp.status_code == 200:
+                batch = _parse_response_records(resp.json())
+                if batch:
+                    matched_base_query = fb_q
+                    first_batch = batch
+                    break
+
+    if not matched_base_query:
+        return [], "", False
+
+    collected: list[dict] = []
     limit = 100
     offset = 0
+    hit_limit = False
+    current_batch = first_batch
 
-    while len(all_recs) < max_records:
-        query_str = f"order by Id desc limit {limit} offset {offset}"
-        resp = requests.get(url, headers=headers, params={"query": query_str}, timeout=25)
-        if resp.status_code != 200:
-            if offset == 0:
-                resp2 = requests.get(
-                    url, headers=headers, params={"query": f"limit {limit} offset {offset}"}, timeout=25
-                )
-                if resp2.status_code != 200:
-                    raise RuntimeError(f"API取得エラー（HTTP {resp.status_code}）: {resp.text[:300]}")
-                batch = _parse_response_records(resp2.json())
-            else:
+    while len(collected) < max_records:
+        if offset > 0:
+            paged_q = f"{matched_base_query} limit {limit} offset {offset}".strip()
+            resp = requests.get(url, headers=headers, params={"query": paged_q}, timeout=25)
+            if resp.status_code != 200:
                 break
-        else:
-            batch = _parse_response_records(resp.json())
+            current_batch = _parse_response_records(resp.json())
 
-        if not batch:
+        if not current_batch:
             break
 
-        all_recs.extend(batch)
-        if len(batch) < limit:
+        for r in current_batch:
+            if _has_subtable_rows(r):
+                collected.append(r)
+                if len(collected) >= max_records:
+                    hit_limit = True
+                    break
+
+        if hit_limit or len(current_batch) < limit:
             break
+
         offset += limit
+        if offset >= max_records:
+            hit_limit = True
+            break
 
-    return all_recs[:max_records]
+    return collected[:max_records], matched_base_query, hit_limit
 
 
 def combine_item_name(book_title: str, sub_item_name: str) -> str:
@@ -333,6 +424,9 @@ def build_customer_invoices(
     invoices: dict[str, dict] = {}
 
     for rec in records:
+        if not _has_subtable_rows(rec):
+            continue
+
         customer = clean_val(rec.get("field-11", ""))
         if not customer:
             continue
@@ -450,7 +544,6 @@ def draw_single_invoice_page(
     zebra_bg = colors.HexColor("#F8FAFC")
     ink_dark = colors.HexColor("#0F172A")
 
-    # タイトル
     c.setFillColor(navy)
     c.setFont(BOLD_FONT_NAME, 18)
     c.drawCentredString(page_w / 2, top_y - 16, "請 求 書")
@@ -458,14 +551,12 @@ def draw_single_invoice_page(
     c.setLineWidth(1.5)
     c.line(page_w / 2 - 75, top_y - 21, page_w / 2 + 75, top_y - 21)
 
-    # 請求日・ページ番号（右上）
     c.setFillColor(ink_dark)
     c.setFont(BOLD_FONT_NAME, 8.5)
     c.drawRightString(page_w - margin_x, top_y - 10, f"請求日：{billing_date_str}")
     c.setFont(BOLD_FONT_NAME, 7.5)
     c.drawRightString(page_w - margin_x, top_y - 21, f"Page {page_idx} / {total_pages}")
 
-    # 宛名（左上）
     c.setFillColor(ink_dark)
     c.setFont(BOLD_FONT_NAME, 13)
     c.drawString(margin_x, top_y - 44, f"{inv_data['customer']} 御中")
@@ -473,13 +564,11 @@ def draw_single_invoice_page(
     c.setLineWidth(1.1)
     c.line(margin_x, top_y - 48, margin_x + 290, top_y - 48)
 
-    # 挨拶文・対象期間
     c.setFont(BOLD_FONT_NAME, 8.5)
     c.drawString(margin_x, top_y - 62, "下記の通りご請求いたします。")
     c.setFillColor(navy)
     c.drawString(margin_x, top_y - 75, f"対象期間：{period_str}")
 
-    # 請求金額ボックス（左上中段）
     box_w, box_h = 260, 32
     box_x = margin_x
     box_y = top_y - 114
@@ -495,7 +584,6 @@ def draw_single_invoice_page(
     c.setFont(BOLD_FONT_NAME, 13.5)
     c.drawRightString(box_x + box_w - 10, box_y + 9, f"¥ {inv_data['total']:,}")
 
-    # 発行元（右上）
     comp_x = page_w - margin_x - 215
     c.setFillColor(navy)
     c.setFont(BOLD_FONT_NAME, 10.5)
@@ -505,7 +593,6 @@ def draw_single_invoice_page(
     c.drawString(comp_x, top_y - 57, f"{COMPANY_INFO['zip']} {COMPANY_INFO['address']}")
     c.drawString(comp_x, top_y - 69, COMPANY_INFO["tel"])
 
-    # 明細テーブル（日付｜品名｜部数｜単価｜金額｜備考）
     table_top = box_y - 14
     hdr_h = 18
     row_h = 21
@@ -562,7 +649,6 @@ def draw_single_invoice_page(
 
         curr_y = y_bot
 
-    # 集計サマリー（税抜合計・消費税・税込合計）
     sum_top = curr_y - 8
     sum_row_h = 18
     sum_box_w = 240
@@ -592,7 +678,6 @@ def draw_single_invoice_page(
         c.setFont(BOLD_FONT_NAME, 9.5 if is_grand else 8.2)
         c.drawRightString(sum_box_x + sum_box_w - 6, sy_bot + 5.5, val_s)
 
-    # 左下：振込先＆フリー入力備考
     left_sec_w = usable_w - sum_box_w - 10
     left_top = sum_top
     left_h = sum_row_h * 3
@@ -750,7 +835,6 @@ def build_excel_invoice_block(
     r += 1
     ws.row_dimensions[r].height = 8
 
-    # 明細ヘッダー（日付｜品名｜部数｜単価｜金額｜備考）
     r += 1
     hdr_titles = ["日付", "品名", "部数", "単価", "金額", "備考"]
     for c_i, h_t in enumerate(hdr_titles, start=1):
@@ -797,7 +881,6 @@ def build_excel_invoice_block(
     r += 1
     ws.row_dimensions[r].height = 8
 
-    # 下部：振込先・備考（左1〜3列）＋ 税抜き合計・消費税・請求金額（右4〜6列）
     s1 = r + 1
     s2 = s1 + 1
     s3 = s1 + 2
@@ -964,6 +1047,14 @@ def main():
         start_date_val = st.date_input("集計開始日（field-76_1）", key="inv_start_date")
         end_date_val = st.date_input("集計終了日（field-76_1）", key="inv_end_date")
 
+        buffer_days_val = st.number_input(
+            "納期（field-46）検索バッファ（±日）",
+            min_value=0,
+            max_value=90,
+            value=DEFAULT_BUFFER_DAYS,
+            step=1,
+        )
+
         if st.button("🔄 データ再取得（キャッシュ更新）", type="primary", use_container_width=True):
             st.cache_data.clear()
 
@@ -979,11 +1070,22 @@ def main():
         return
 
     try:
-        with st.spinner("＠ポケットから受注・明細データを取得中..."):
-            all_records = fetch_all_order_records()
+        with st.spinner("＠ポケットから期間内の受注・明細データを取得中..."):
+            all_records, used_query, hit_limit = fetch_filtered_order_records(
+                start_date=start_date_val,
+                end_date=end_date_val,
+                selected_closing=selected_closing_code,
+                buffer_days=int(buffer_days_val),
+                max_records=MAX_QUERY_RECORDS,
+            )
     except Exception as e:
         st.error(f"データ取得に失敗しました：{e}")
         return
+
+    if hit_limit:
+        st.warning(
+            f"取得件数が上限（{MAX_QUERY_RECORDS} 件）に達しました。対象期間を短くするか、締日グループ・検索バッファを調整してください。"
+        )
 
     invoices_dict = build_customer_invoices(
         records=all_records,
