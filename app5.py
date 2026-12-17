@@ -42,6 +42,7 @@ TAX_RATE = Decimal("0.10")
 ITEMS_PER_PAGE = 18
 MAX_QUERY_RECORDS = 1000
 DEFAULT_BUFFER_DAYS = 14
+DEFAULT_POCKET_BASE_URL = "https://app070.at-pocket.com/arkf05_bb"
 
 CLOSING_OPTIONS = [
     ("すべて", None),
@@ -68,7 +69,7 @@ def _get_pocket_config() -> tuple[str, str]:
     毎回最新の st.secrets から API キーとベース URL を取得する。
     """
     api_key = ""
-    base_url = "https://app070.at-pocket.com/arkf05_bb"
+    base_url = DEFAULT_POCKET_BASE_URL
 
     try:
         if "pocket" in st.secrets:
@@ -291,11 +292,14 @@ def extract_record_id(item: dict, rec_body: dict) -> str:
     return ""
 
 
-def _parse_response_records(data: dict) -> list[dict]:
+def _parse_response_records(
+    data: dict, base_url: str = DEFAULT_POCKET_BASE_URL
+) -> list[dict]:
     raw_items = data.get("records", data.get("Data", data.get("Records", [])))
     if not isinstance(raw_items, list):
         return []
 
+    clean_base = base_url.rstrip("/")
     parsed = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -307,7 +311,7 @@ def _parse_response_records(data: dict) -> list[dict]:
         merged = {**item, **rec_body}
         merged["_recordId"] = rec_id
         merged["_detail_url"] = (
-            f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{rec_id}/detail" if rec_id else ""
+            f"{clean_base}/apps/{APP_ID}/records/{rec_id}/detail" if rec_id else ""
         )
         parsed.append(merged)
     return parsed
@@ -370,7 +374,8 @@ def _fetch_filtered_order_records_cached(
             "Secrets に API キーが設定されていません（[pocket] の api_key または ATPOCKET_API_TOKEN を確認してください）。"
         )
 
-    url = f"{base_url.rstrip('/')}/api/apps/{APP_ID}/records"
+    clean_base = base_url.rstrip("/")
+    url = f"{clean_base}/api/apps/{APP_ID}/records"
     headers = {
         "X-At-Pocket-API-Key": api_key,
         "Accept": "application/json",
@@ -394,7 +399,7 @@ def _fetch_filtered_order_records_cached(
             test_q = f"{base_q}{c_clause} limit 100 offset 0"
             resp = requests.get(url, headers=headers, params={"query": test_q}, timeout=25)
             if resp.status_code == 200:
-                batch = _parse_response_records(resp.json())
+                batch = _parse_response_records(resp.json(), base_url=clean_base)
                 if batch:
                     matched_base_query = f"{base_q}{c_clause}"
                     first_batch = batch
@@ -407,7 +412,7 @@ def _fetch_filtered_order_records_cached(
             test_q = f"{fb_q} limit 100 offset 0".strip()
             resp = requests.get(url, headers=headers, params={"query": test_q}, timeout=25)
             if resp.status_code == 200:
-                batch = _parse_response_records(resp.json())
+                batch = _parse_response_records(resp.json(), base_url=clean_base)
                 if batch:
                     matched_base_query = fb_q
                     first_batch = batch
@@ -428,7 +433,7 @@ def _fetch_filtered_order_records_cached(
             resp = requests.get(url, headers=headers, params={"query": paged_q}, timeout=25)
             if resp.status_code != 200:
                 break
-            current_batch = _parse_response_records(resp.json())
+            current_batch = _parse_response_records(resp.json(), base_url=clean_base)
 
         if not current_batch:
             break
@@ -568,10 +573,6 @@ def build_profit_loss_summary(
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """
     【タブ2用】期間と締日グループに基づき、区分「売上」「外注」「仕入」を集計する。
-    戻り値:
-      1. 顧客別収支一覧（得意先 field-11 基準）
-      2. 外注/仕入先別集計一覧（field-76_12 基準）
-      3. 納品先別集計一覧（field-76_10 基準）
     """
     by_customer: dict[str, dict] = {}
     by_vendor: dict[str, dict] = {}
@@ -605,7 +606,6 @@ def build_profit_loss_summary(
             vendor_name = clean_val(r_body.get(VENDOR_FIELD, "")) or "（外注/仕入先未設定）"
             dest_name = clean_val(r_body.get(DEST_FIELD, "")) or "（納品先未設定）"
 
-            # 1. 顧客別収支
             if customer not in by_customer:
                 by_customer[customer] = {
                     "得意先": customer,
@@ -622,7 +622,6 @@ def build_profit_loss_summary(
                 by_customer[customer]["仕入高"] += amt_int
             by_customer[customer]["明細件数"] += 1
 
-            # 2. 外注/仕入先別（field-76_12）
             if is_outsource or is_purchase:
                 if vendor_name not in by_vendor:
                     by_vendor[vendor_name] = {
@@ -641,7 +640,6 @@ def build_profit_loss_summary(
                 )
                 by_vendor[vendor_name]["件数"] += 1
 
-            # 3. 納品先別（field-76_10）
             if dest_name not in by_dest:
                 by_dest[dest_name] = {
                     "納品先": dest_name,
@@ -846,7 +844,6 @@ def generate_summary_excel_bytes(
                 else:
                     cell.alignment = Alignment(horizontal="left", vertical="center")
 
-        # 合計行
         tot_row = hdr_row + 1 + len(rows)
         ws.row_dimensions[tot_row].height = 20
         for c_i, h_name in enumerate(headers, start=1):
